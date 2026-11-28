@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+"""Zero-dependency forbidden pattern and secret scanner for FastAPI backends."""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+from ast_audit import (
+    Finding,
+    SKIP_DIRS,
+    const_bool,
+    const_str,
+    dotted_name,
+    get_kwarg,
+    is_line_allowed,
+    iter_python_files,
+    read_lines,
+    rel_posix,
+)
+
+SENSITIVE_VAR_RE = re.compile(
+    r"(?:password|passwd|pwd|secret|api_key|apikey|access_token|refresh_token|jwt_secret|private_key|auth_token)",
+    re.IGNORECASE,
+)
+
+SENSITIVE_LOG_RE = re.compile(
+    r"\b(?:password|passwd|secret|token|authorization|api_key|credit_card|card_number|cvv|ssn|tc_no|refresh_token|access_token|bearer)\b",
+    re.IGNORECASE,
+)
+
+HARDCODED_SECRET_PATTERNS = [
+    ("OpenAI / Stripe-style key", re.compile(r"\b(?:sk_live_|sk_test_|pk_live_|rk_live_|ghp_|gho_|github_pat_|AIza)[A-Za-z0-9_\-]{12,}")),
+    ("AWS Access Key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("Private key PEM block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
+    ("Hardcoded DB password in URL", re.compile(r"(?:postgres(?:ql)?(?:\+\w+)?|mysql(?:\+\w+)?|redis)://[^:/\s]+:[^@\s${}<>]{4,}@(?!localhost\b|127\.0\.0\.1\b|db\b|postgres\b)")),
+]
+
+PLACEHOLDER_SECRETS = {
+    "",
+    "changeme",
+    "change-me",
+    "placeholder",
+    "example",
+    "your-secret-here",
+    "replace-me",
+    "dummy",
+    "test",
+    "dev",
+}
+
+
+def _is_git_ignored(root: Path, path: Path) -> bool:
+    if not (root / ".git").exists():
+        return False
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "check-ignore", "-q", str(path.relative_to(root))],
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        return proc.returncode == 0
+    except OSError:
+        return False
+
+
+def _is_main_guard(node: ast.If) -> bool:
+    if isinstance(node.test, ast.Compare) and len(node.test.comparators) == 1:
+        left = node.test.left
+        right = node.test.comparators[0]
+        if isinstance(left, ast.Name) and left.id == "__name__" and const_str(right) == "__main__":
+            return True
+    return False
+
+
+def _collect_main_guard_lines(tree: ast.AST) -> set[int]:
+    lines: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.If) and _is_main_guard(node):
+            for sub in ast.walk(node):
+                if hasattr(sub, "lineno"):
+                    lines.add(sub.lineno)
+    return lines
+
+
+def _call_logs_sensitive_data(call: ast.Call) -> bool:
+    for arg in list(call.args) + [kw.value for kw in call.keywords]:
+        for sub in ast.walk(arg):
+            if isinstance(sub, ast.Name) and SENSITIVE_LOG_RE.search(sub.id):
+                return True
+            if isinstance(sub, ast.Attribute) and SENSITIVE_LOG_RE.search(sub.attr):
+                return True
+            if isinstance(sub, ast.FormattedValue):
+                if isinstance(sub.value, ast.Name) and SENSITIVE_LOG_RE.search(sub.value.id):
+                    return True
+                if isinstance(sub.value, ast.Attribute) and SENSITIVE_LOG_RE.search(sub.value.attr):
+                    return True
+            if isinstance(sub, ast.Subscript) and isinstance(sub.slice, ast.Constant) and isinstance(sub.slice.value, str):
+                if SENSITIVE_LOG_RE.search(sub.slice.value):
+                    return True
+    return False
+
+
+def scan_forbidden(root: Path) -> tuple[list[Finding], int, int]:
+    root = root.resolve()
+
+    env_files: list[str] = []
+    hardcoded_secrets: list[str] = []
+    tls_disabled: list[str] = []
+    sql_injection: list[str] = []
+    raw_prints: list[str] = []
+    sensitive_logs: list[str] = []
+    empty_excepts: list[str] = []
+
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        parts = set(path.relative_to(root).parts)
+        if parts & SKIP_DIRS:
+            continue
+        name = path.name
+        is_env = (name == ".env" or (name.startswith(".env.") and not name.endswith((".example", ".sample", ".template"))))
+        is_priv_key = name.endswith((".pem", ".key", ".p12"))
+        if (is_env or is_priv_key) and not _is_git_ignored(root, path):
+            env_files.append(rel_posix(path, root))
+
+    for path in iter_python_files(root):
+        lines = read_lines(path)
+        src = "\n".join(lines)
+        rel = rel_posix(path, root)
+        try:
+            tree = ast.parse(src, filename=str(path))
+        except SyntaxError:
+            continue
+
+        main_guard_lines = _collect_main_guard_lines(tree)
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str) and not is_line_allowed(lines, node.lineno):
+                    val = node.value.value.strip()
+                    matched_pat = False
+                    for label, pat in HARDCODED_SECRET_PATTERNS:
+                        if pat.search(val):
+                            hardcoded_secrets.append(f"{rel}:{node.lineno} ({label})")
+                            matched_pat = True
+                            break
+                    if not matched_pat and len(val) >= 8 and val.lower() not in PLACEHOLDER_SECRETS:
+                        for t in node.targets:
+                            tname = dotted_name(t)
+                            if tname and SENSITIVE_VAR_RE.search(tname) and not val.startswith(("${", "env:", "os.")):
+                                hardcoded_secrets.append(f"{rel}:{node.lineno} (hardcoded {tname})")
+                                break
+
+            elif isinstance(node, ast.Call) and not is_line_allowed(lines, node.lineno):
+                fname = dotted_name(node.func)
+                base = fname.split(".")[-1]
+
+                for arg in list(node.args) + [kw.value for kw in node.keywords]:
+                    sval = const_str(arg)
+                    if sval:
+                        for label, pat in HARDCODED_SECRET_PATTERNS:
+                            if pat.search(sval):
+                                hardcoded_secrets.append(f"{rel}:{node.lineno} ({label})")
+                                break
+
+                if fname == "print" and node.lineno not in main_guard_lines:
+                    raw_prints.append(f"{rel}:{node.lineno}")
+
+                if const_bool(get_kwarg(node, "verify")) is False:
+                    tls_disabled.append(f"{rel}:{node.lineno} ({fname})")
+
+                if base in {"text", "execute", "exec_driver_sql"} and node.args:
+                    arg0 = node.args[0]
+                    is_dynamic_sql = (
+                        isinstance(arg0, ast.JoinedStr)
+                        or (isinstance(arg0, ast.BinOp) and isinstance(arg0.op, (ast.Mod, ast.Add)))
+                        or (isinstance(arg0, ast.Call) and isinstance(arg0.func, ast.Attribute) and arg0.func.attr == "format")
+                    )
+                    if is_dynamic_sql:
+                        sql_injection.append(f"{rel}:{node.lineno} ({fname})")
+
+                if base in {"debug", "info", "warning", "warn", "error", "critical", "exception"}:
+                    recv = dotted_name(node.func.value).lower() if isinstance(node.func, ast.Attribute) else ""
+                    if any(k in recv for k in ("log", "logger", "logging")):
+                        if _call_logs_sensitive_data(node):
+                            sensitive_logs.append(f"{rel}:{node.lineno} ({fname})")
+
+            elif isinstance(node, ast.ExceptHandler) and not is_line_allowed(lines, node.lineno):
+                if len(node.body) == 1 and isinstance(node.body[0], ast.Pass):
+                    empty_excepts.append(f"{rel}:{node.lineno}")
+
+    def _dedup(items: list[str]) -> list[str]:
+        return list(dict.fromkeys(items))
+
+    env_files = _dedup(env_files)
+    hardcoded_secrets = _dedup(hardcoded_secrets)
+    tls_disabled = _dedup(tls_disabled)
+    sql_injection = _dedup(sql_injection)
+    raw_prints = _dedup(raw_prints)
+    sensitive_logs = _dedup(sensitive_logs)
+    empty_excepts = _dedup(empty_excepts)
+
+    findings: list[Finding] = []
+    if env_files:
+        findings.append(
+            Finding(
+                id="committed-env-or-key",
+                section="API Security & Ops",
+                level="blocking",
+                title="Committed .env or private key file in repository",
+                detail=f"Secret files present outside .gitignore: {', '.join(env_files)}.",
+                fix="Remove from git history, rotate all exposed credentials, keep only `.env.example`, and ignore `.env` / `*.pem` / `*.key` in `.gitignore`.",
+                locations=env_files,
+            )
+        )
+    if hardcoded_secrets:
+        findings.append(
+            Finding(
+                id="hardcoded-secrets",
+                section="API Security & Ops",
+                level="blocking",
+                title="Hardcoded secret or database credential in source code",
+                detail=f"Found secret literal(s) in code (values redacted): {', '.join(hardcoded_secrets)}.",
+                fix="Load all secrets and database URLs from environment variables via `pydantic-settings` (never hardcode literals).",
+                locations=hardcoded_secrets,
+            )
+        )
+    if tls_disabled:
+        findings.append(
+            Finding(
+                id="tls-verify-disabled",
+                section="API Security & Ops",
+                level="blocking",
+                title="TLS certificate verification disabled (verify=False)",
+                detail=f"Disabled TLS verification enables MITM attacks: {', '.join(tls_disabled)}.",
+                fix="Remove `verify=False` and configure the proper CA bundle when needed.",
+                locations=tls_disabled,
+            )
+        )
+    if sql_injection:
+        findings.append(
+            Finding(
+                id="raw-sql-interpolation",
+                section="API Security & Ops",
+                level="blocking",
+                title="Dynamic SQL string interpolation (SQL injection risk)",
+                detail=f"Interpolated SQL passed to `text()` / `execute()`: {', '.join(sql_injection)}.",
+                fix="Use SQLAlchemy bind parameters (`text('SELECT ... WHERE id = :id'), {'id': val}`) or Core/ORM expressions.",
+                locations=sql_injection,
+            )
+        )
+    if raw_prints:
+        findings.append(
+            Finding(
+                id="raw-print-calls",
+                section="API Security & Ops",
+                level="warning",
+                title="Raw print() calls in application code",
+                detail=f"`print()` bypasses structured logging, levels, and redaction filters: {', '.join(raw_prints)}.",
+                fix="Replace with structured `logging.getLogger(__name__)` calls.",
+                locations=raw_prints,
+            )
+        )
+    if sensitive_logs:
+        findings.append(
+            Finding(
+                id="sensitive-data-in-logs",
+                section="API Security & Ops",
+                level="warning",
+                title="Potential token, password, or PII written to logs",
+                detail=f"Log call references sensitive field(s): {', '.join(sensitive_logs)}.",
+                fix="Redact secrets/tokens/PII before logging; log only opaque user/request IDs.",
+                locations=sensitive_logs,
+            )
+        )
+    if empty_excepts:
+        findings.append(
+            Finding(
+                id="empty-except-pass",
+                section="API Security & Ops",
+                level="warning",
+                title="Silenced exception block (except: pass)",
+                detail=f"Silent `except ...: pass` hides production failures: {', '.join(empty_excepts)}.",
+                fix="Catch specific exception types and log or handle them explicitly.",
+                locations=empty_excepts,
+            )
+        )
+
+    blocking_count = len(env_files) + len(hardcoded_secrets) + len(tls_disabled) + len(sql_injection)
+    warning_count = len(raw_prints) + len(sensitive_logs) + len(empty_excepts)
+    return findings, blocking_count, warning_count
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Check FastAPI project for forbidden security & logging patterns")
+    parser.add_argument("project", type=Path, help="Path to backend project")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Print findings as JSON")
+    args = parser.parse_args(argv)
+
+    if not args.project.exists():
+        print(f"Error: project path does not exist: {args.project}", file=sys.stderr)
+        return 2
+
+    findings, blocking_count, warning_count = scan_forbidden(args.project)
+    if args.as_json:
+        print(json.dumps({"blocking": blocking_count, "warnings": warning_count, "items": [f.to_dict() for f in findings]}, indent=2))
+    else:
+        for f in findings:
+            icon = "❌" if f.level == "blocking" else "⚠️"
+            print(f"{icon} {f.title}: {f.detail}")
+        print(f"Summary: {blocking_count} blocking, {warning_count} warning")
+
+    return 1 if blocking_count > 0 else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

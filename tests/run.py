@@ -1,0 +1,384 @@
+#!/usr/bin/env python3
+"""Self-testing regression suite for fastapi-prod-ready.
+
+Usage:
+    python tests/run.py                 # run all fixtures + skills + install + live probe
+    python tests/run.py clean           # run a single fixture or test group
+
+Zero external dependencies — Python 3.11+ stdlib only.
+Exits with code 1 on any failure.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS = ROOT / "skills" / "fastapi-prod-ready" / "scripts"
+FIXTURES_DIR = ROOT / "tests" / "fixtures"
+
+sys.path.insert(0, str(SCRIPTS))
+import concurrency_probe  # noqa: E402
+
+
+def run_fixture(fixture_dir: Path) -> tuple[int, list[str]]:
+    expected = json.loads((fixture_dir / "expected.json").read_text(encoding="utf-8"))
+    problems: list[str] = []
+    checks = 0
+
+    with tempfile.TemporaryDirectory(prefix=f"fpr_{fixture_dir.name}_") as tmp:
+        out_dir = Path(tmp)
+        extra_args = [str(a) for a in expected.get("args", [])]
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPTS / "backend_report.py"),
+                str(fixture_dir),
+                "--out",
+                str(out_dir),
+                "--no-fail",
+                *extra_args,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        findings_file = out_dir / "findings.json"
+        if not findings_file.is_file():
+            problems.append(f"backend_report.py wrote no findings.json:\n{proc.stderr}")
+            return checks + 1, problems
+
+        report = json.loads(findings_file.read_text(encoding="utf-8"))
+        items: list[dict[str, object]] = report.get("items", [])
+
+        if "verdict" in expected:
+            checks += 1
+            if report.get("verdict") != expected["verdict"]:
+                problems.append(
+                    f"verdict mismatch: got {report.get('verdict')!r}, expected {expected['verdict']!r}"
+                )
+
+        def named(spec: dict[str, object]) -> list[dict[str, object]]:
+            return [
+                i
+                for i in items
+                if i.get("title") == spec.get("title")
+                and (
+                    spec.get("section_contains") is None
+                    or str(spec["section_contains"]) in str(i.get("section", ""))
+                )
+            ]
+
+        for spec in expected.get("must", []):
+            checks += 1
+            label = f'"{spec["title"]}"'
+            found = named(spec)
+            if not found:
+                problems.append(f"missing: {label} (expected {spec['level']})")
+                continue
+            match = next((i for i in found if i.get("level") == spec["level"]), None)
+            if match is None:
+                got_levels = "/".join(str(i.get("level")) for i in found)
+                problems.append(f"wrong level: {label} is {got_levels}, expected {spec['level']}")
+                continue
+            detail = str(match.get("detail", ""))
+            want = spec.get("detail_contains")
+            if want and str(want) not in detail:
+                problems.append(f"{label} does not mention {want!r}: {detail}")
+            decoy = spec.get("detail_not_contains")
+            if decoy and str(decoy) in detail:
+                problems.append(f"false positive: {label} mentions decoy {decoy!r}: {detail}")
+
+        for spec in expected.get("must_not", []):
+            checks += 1
+            levels = spec.get("levels")
+            found = [i for i in named(spec) if levels is None or i.get("level") in levels]
+            if found:
+                got_levels = "/".join(str(i.get("level")) for i in found)
+                problems.append(
+                    f'false positive: "{spec["title"]}" reported as {got_levels}: {found[0].get("detail")}'
+                )
+
+        if "forbidden" in expected:
+            checks += 1
+            want_forb = expected["forbidden"]
+            fproc = subprocess.run(
+                [sys.executable, str(SCRIPTS / "check_forbidden.py"), str(fixture_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            m = re.search(r"(\d+) blocking, (\d+) warning", fproc.stdout)
+            got = {
+                "blocking": int(m.group(1)) if m else -1,
+                "warnings": int(m.group(2)) if m else -1,
+            }
+            if got["blocking"] != want_forb["blocking"] or got["warnings"] != want_forb["warnings"]:
+                problems.append(f"check_forbidden: got {got}, expected {want_forb}\n{fproc.stdout.strip()}")
+
+    return checks, problems
+
+
+def check_skills() -> list[str]:
+    problems: list[str] = []
+    skills_dir = ROOT / "skills"
+    kit_dir = skills_dir / "fastapi-prod-ready"
+
+    expected_skills = {"fastapi-prod-ready", "backend-review", "concurrency-check", "migration-review"}
+    found_skills = {d.name for d in skills_dir.iterdir() if d.is_dir()}
+    missing_skills = expected_skills - found_skills
+    if missing_skills:
+        problems.append(f"missing skill directories: {sorted(missing_skills)}")
+
+    generated_reports = {
+        "BACKEND_REPORT.md",
+        "CONCURRENCY_REPORT.md",
+        "MIGRATION_REPORT.md",
+        "SKILL.md",
+        "CHANGELOG.md",
+        "AGENTS.md",
+        "CLAUDE.md",
+        "README.md",
+    }
+
+    for skill_dir in sorted(d for d in skills_dir.iterdir() if d.is_dir()):
+        name = skill_dir.name
+        skill_md = skill_dir / "SKILL.md"
+        if not skill_md.is_file():
+            problems.append(f"{name}: missing SKILL.md")
+            continue
+        text = skill_md.read_text(encoding="utf-8").replace("\r\n", "\n")
+        fm = re.match(r"^---\n([\s\S]*?)\n---\n", text)
+        if not fm:
+            problems.append(f"{name}: SKILL.md missing YAML frontmatter")
+            continue
+        front = fm.group(1)
+        m_name = re.search(r"^name:\s*(.+)$", front, re.MULTILINE)
+        declared = m_name.group(1).strip() if m_name else ""
+        if declared != name:
+            problems.append(f"{name}: frontmatter name is {declared!r}")
+        if not re.match(r"^[a-z0-9]+(-[a-z0-9]+)*$", name) or len(name) > 64:
+            problems.append(f"{name}: invalid Agent Skills slug name")
+        m_desc = re.search(r"^description:\s*(.+)$", front, re.MULTILINE)
+        desc = m_desc.group(1).strip() if m_desc else ""
+        if not desc:
+            problems.append(f"{name}: missing description")
+        elif len(desc) > 1024:
+            problems.append(f"{name}: description too long ({len(desc)} > 1024)")
+
+        for md in sorted(skill_dir.glob("*.md")):
+            body = md.read_text(encoding="utf-8")
+            for ref in re.finditer(r"<kit>/([\w./-]+)", body):
+                target = ref.group(1).rstrip(".,;:")
+                if not (kit_dir / target).exists():
+                    problems.append(f"{name}/{md.name}: <kit>/{target} does not exist")
+            for ref in re.finditer(r"`([A-Z][A-Z0-9-]+\.md)`", body):
+                target = ref.group(1)
+                if (
+                    target not in generated_reports
+                    and not (skill_dir / target).is_file()
+                    and not (kit_dir / target).is_file()
+                ):
+                    problems.append(f"{name}/{md.name}: `{target}` does not exist")
+
+    return problems
+
+
+def check_install_and_starter() -> list[str]:
+    problems: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="fpr_starter_") as tmp:
+        project = Path(tmp) / "demo_api"
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPTS / "install.py"), str(project), "--starter"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return [f"install.py --starter failed:\n{proc.stderr}\n{proc.stdout}"]
+
+        for rel in (
+            "app/main.py",
+            "app/db.py",
+            "app/models.py",
+            "Dockerfile",
+            "AGENTS.md",
+            "CLAUDE.md",
+            "tools/fastapi_prod_ready/backend_report.py",
+            "tools/fastapi_prod_ready/concurrency_probe.py",
+        ):
+            if not (project / rel).is_file():
+                problems.append(f"starter missing expected file: {rel}")
+
+        out_dir = Path(tmp) / "report"
+        rproc = subprocess.run(
+            [
+                sys.executable,
+                str(project / "tools" / "fastapi_prod_ready" / "backend_report.py"),
+                str(project),
+                "--out",
+                str(out_dir),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        findings_path = out_dir / "findings.json"
+        if not findings_path.is_file():
+            problems.append(f"starter backend_report.py wrote no findings.json:\n{rproc.stderr}")
+        else:
+            report = json.loads(findings_path.read_text(encoding="utf-8"))
+            if report.get("verdict") != "READY":
+                bad = [i for i in report.get("items", []) if i.get("level") in {"blocking", "warning"}]
+                problems.append(f"starter verdict is {report.get('verdict')} (expected READY): {bad}")
+
+    return problems
+
+
+async def _run_live_probe_self_test() -> list[str]:
+    problems: list[str] = []
+    order_counter = 0
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal order_counter
+        try:
+            req_line = await reader.readline()
+            parts = req_line.decode("latin-1", errors="replace").strip().split(" ")
+            method = parts[0] if parts else "GET"
+            path = parts[1] if len(parts) > 1 else "/"
+            content_length = 0
+            while True:
+                line = await reader.readline()
+                if not line or line in (b"\r\n", b"\n"):
+                    break
+                decoded = line.decode("latin-1", errors="replace")
+                if decoded.lower().startswith("content-length:"):
+                    content_length = int(decoded.split(":", 1)[1].strip())
+            if content_length:
+                await reader.readexactly(content_length)
+
+            status = "200 OK"
+            if path == "/fast":
+                await asyncio.sleep(0.03)
+                body = b'{"status":"ok"}'
+            elif path == "/blocking":
+                time.sleep(0.035)
+                body = b'{"status":"blocked"}'
+            elif path == "/orders" and method == "POST":
+                order_counter += 1
+                status = "201 Created"
+                body = json.dumps({"id": order_counter}).encode("utf-8")
+            else:
+                body = b'{"status":"ok"}'
+
+            resp = (
+                f"HTTP/1.1 {status}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("latin-1") + body
+            writer.write(resp)
+            await writer.drain()
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:  # noqa: BLE001
+                pass
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    base = f"http://127.0.0.1:{port}"
+    try:
+        _, _, _, fast_findings = await concurrency_probe.run_live_probe(f"{base}/fast", [2, 8])
+        if any(f.id == "live-event-loop-block" for f in fast_findings):
+            problems.append("live probe falsely flagged /fast async endpoint as event-loop blocking")
+        if any(f.level == "blocking" for f in fast_findings):
+            problems.append(f"live probe reported unexpected blocking finding on /fast: {fast_findings}")
+
+        _, _, _, block_findings = await concurrency_probe.run_live_probe(f"{base}/blocking", [2, 8])
+        if not any(f.id == "live-event-loop-block" for f in block_findings):
+            problems.append(f"live probe failed to detect event-loop blocking on /blocking: {block_findings}")
+
+        _, _, idemp, idemp_findings = await concurrency_probe.run_live_probe(
+            f"{base}/orders",
+            [2],
+            method="POST",
+            body=b'{"item":1}',
+            idempotency_check=True,
+        )
+        if not (idemp and idemp.duplicate_created) or not any(
+            f.id == "live-double-click-duplicate" for f in idemp_findings
+        ):
+            problems.append(f"live probe failed to detect double-click duplicate creation: {idemp}")
+    finally:
+        server.close()
+        await server.wait_closed()
+
+    return problems
+
+
+def main(argv: list[str] | None = None) -> int:
+    selected = set(argv or sys.argv[1:])
+    failed = 0
+    total_checks = 0
+
+    for fdir in sorted(d for d in FIXTURES_DIR.iterdir() if d.is_dir()):
+        if selected and fdir.name not in selected:
+            continue
+        checks, problems = run_fixture(fdir)
+        total_checks += checks
+        if not problems:
+            print(f"PASS  {fdir.name}")
+        else:
+            failed += 1
+            print(f"FAIL  {fdir.name}")
+            for p in problems:
+                print("      - " + p.replace("\n", "\n        "))
+
+    if not selected or "skills" in selected:
+        total_checks += 1
+        problems = check_skills()
+        if not problems:
+            print("PASS  skills")
+        else:
+            failed += 1
+            print("FAIL  skills")
+            for p in problems:
+                print(f"      - {p}")
+
+    if not selected or "install" in selected:
+        total_checks += 1
+        problems = check_install_and_starter()
+        if not problems:
+            print("PASS  install")
+        else:
+            failed += 1
+            print("FAIL  install")
+            for p in problems:
+                print(f"      - {p}")
+
+    if not selected or "probe" in selected:
+        total_checks += 1
+        problems = asyncio.run(_run_live_probe_self_test())
+        if not problems:
+            print("PASS  probe")
+        else:
+            failed += 1
+            print("FAIL  probe")
+            for p in problems:
+                print(f"      - {p}")
+
+    print(f"\n{total_checks} checks, {'everything passes' if failed == 0 else f'{failed} test(s) failed'}.")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

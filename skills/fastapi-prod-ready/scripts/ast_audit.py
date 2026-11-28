@@ -1,0 +1,1281 @@
+#!/usr/bin/env python3
+"""Zero-dependency Python 3.11+ AST auditor for FastAPI + PostgreSQL + SQLAlchemy 2.0 (async).
+
+Inspects Python source files via the standard library `ast` module so comments,
+docstrings, and string literals never trigger false alarms. Supports inline
+line-level exemptions with `# prod-ready:allow` or `# forbidden:allow`.
+
+Standalone usage:
+    python ast_audit.py <project_dir> [--json]
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import re
+import sys
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Iterable
+
+SKIP_DIRS = {
+    ".git",
+    ".hg",
+    ".svn",
+    ".venv",
+    "venv",
+    "env",
+    "__pycache__",
+    "node_modules",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "build",
+    "dist",
+    "reports",
+    ".tox",
+    ".eggs",
+    "site-packages",
+}
+
+ALLOW_MARKER_RE = re.compile(r"#\s*(?:prod-ready|forbidden):allow\b")
+
+HTTP_ROUTE_METHODS = {"get", "post", "put", "patch", "delete", "head", "options", "api_route"}
+
+CRITICAL_POST_KEYWORDS = (
+    "order",
+    "pay",
+    "payment",
+    "charge",
+    "transfer",
+    "withdraw",
+    "deposit",
+    "refund",
+    "checkout",
+    "purchase",
+    "book",
+    "booking",
+    "appointment",
+    "redeem",
+    "coupon",
+    "invoice",
+    "subscribe",
+    "subscription",
+    "wallet",
+)
+
+RMW_STATE_NAMES = {
+    "balance",
+    "stock",
+    "quantity",
+    "qty",
+    "amount",
+    "credit",
+    "credits",
+    "quota",
+    "seats",
+    "slots",
+    "available",
+    "remaining",
+    "count",
+    "status",
+    "used",
+    "redeemed",
+    "booked",
+    "claimed",
+    "coupon",
+    "inventory",
+    "limit",
+    "points",
+}
+
+GLOBAL_STATE_HINTS = (
+    "cache",
+    "store",
+    "session",
+    "token",
+    "rate_limit",
+    "limiter",
+    "request_count",
+    "requests_count",
+    "hits",
+    "bucket",
+    "counter",
+    "lock",
+    "active_user",
+    "in_memory",
+    "pending",
+    "queue",
+    "job",
+    "state",
+    "memory",
+    "users_db",
+    "orders_db",
+    "items_db",
+)
+
+AUTH_DEPENDENCY_HINTS = (
+    "user",
+    "auth",
+    "token",
+    "current",
+    "principal",
+    "permission",
+    "role",
+    "admin",
+    "tenant",
+    "org",
+    "jwt",
+    "oauth",
+    "api_key",
+    "bearer",
+    "security",
+)
+
+OWNERSHIP_HINTS = (
+    "current_user",
+    "owner_id",
+    "user_id",
+    "tenant_id",
+    "org_id",
+    "account_id",
+    "created_by",
+    "check_owner",
+    "authorize",
+    "is_admin",
+    "is_superuser",
+    "has_permission",
+)
+
+HEALTH_LIVENESS_PATHS = {"/healthz", "/livez", "/health/live", "/health/liveness"}
+HEALTH_READINESS_PATHS = {"/readyz", "/health/ready", "/health/readiness"}
+HEALTH_GENERIC_PATHS = {"/health", "/ping", "/status"}
+
+BLOCKING_SYNC_MODULES = {
+    "requests": {"get", "post", "put", "patch", "delete", "head", "options", "request", "Session"},
+    "time": {"sleep"},
+    "urllib.request": {"urlopen", "urlretrieve"},
+    "httpx": {"get", "post", "put", "patch", "delete", "head", "options", "request", "Client"},
+    "psycopg2": {"connect"},
+    "psycopg": {"connect"},
+    "bcrypt": {"hashpw", "checkpw", "gensalt"},
+    "hashlib": {"pbkdf2_hmac", "scrypt"},
+}
+
+BLOCKING_BARE_NAMES = {"urlopen", "pbkdf2_hmac", "scrypt", "hashpw", "checkpw"}
+
+TX_HTTP_METHODS = {"get", "post", "put", "patch", "delete", "head", "options", "request", "send"}
+
+NON_JSON_RESPONSE_CLASSES = {
+    "Response",
+    "PlainTextResponse",
+    "HTMLResponse",
+    "StreamingResponse",
+    "FileResponse",
+    "RedirectResponse",
+}
+
+
+@dataclass
+class Finding:
+    id: str
+    section: str
+    level: str  # blocking | warning | manual | ok
+    title: str
+    detail: str
+    fix: str
+    locations: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, object]:
+        return asdict(self)
+
+
+def rel_posix(path: Path, root: Path) -> str:
+    try:
+        return path.relative_to(root).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
+def iter_python_files(root: Path, *, include_tests: bool = False, include_alembic: bool = False) -> list[Path]:
+    result: list[Path] = []
+    for path in sorted(root.rglob("*.py")):
+        parts = set(path.relative_to(root).parts)
+        if parts & SKIP_DIRS:
+            continue
+        if "fastapi_prod_ready" in parts:
+            continue
+        if not include_alembic and ("alembic" in parts or "migrations" in parts):
+            continue
+        if not include_tests:
+            name = path.name
+            if "tests" in parts or "test" in parts or name.startswith("test_") or name.endswith("_test.py"):
+                continue
+        result.append(path)
+    return result
+
+
+def read_lines(path: Path) -> list[str]:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+
+
+def is_line_allowed(lines: list[str], lineno: int) -> bool:
+    if lineno <= 0 or lineno > len(lines):
+        return False
+    if ALLOW_MARKER_RE.search(lines[lineno - 1]):
+        return True
+    if lineno >= 2 and ALLOW_MARKER_RE.search(lines[lineno - 2]):
+        return True
+    return False
+
+
+def dotted_name(node: ast.AST | None) -> str:
+    if node is None:
+        return ""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        prefix = dotted_name(node.value)
+        return f"{prefix}.{node.attr}" if prefix else node.attr
+    if isinstance(node, ast.Call):
+        return dotted_name(node.func)
+    if isinstance(node, ast.Subscript):
+        return dotted_name(node.value)
+    return ""
+
+
+def get_kwarg(call: ast.Call, name: str) -> ast.AST | None:
+    for kw in call.keywords:
+        if kw.arg == name:
+            return kw.value
+    return None
+
+
+def const_str(node: ast.AST | None) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return None
+
+
+def const_bool(node: ast.AST | None) -> bool | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, bool):
+        return node.value
+    return None
+
+
+def const_int(node: ast.AST | None) -> int | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+        return node.value
+    return None
+
+
+def collect_imports(tree: ast.AST) -> tuple[dict[str, str], dict[str, tuple[str, str]]]:
+    mod_aliases: dict[str, str] = {}
+    sym_imports: dict[str, tuple[str, str]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                local = alias.asname or alias.name.split(".")[0]
+                mod_aliases[local] = alias.name
+                if "." in alias.name and not alias.asname:
+                    mod_aliases[alias.name] = alias.name
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            for alias in node.names:
+                local = alias.asname or alias.name
+                sym_imports[local] = (mod, alias.name)
+    return mod_aliases, sym_imports
+
+
+def resolve_call(
+    call: ast.Call,
+    mod_aliases: dict[str, str],
+    sym_imports: dict[str, tuple[str, str]],
+) -> tuple[str, str]:
+    raw = dotted_name(call.func)
+    if not raw:
+        return "", ""
+    parts = raw.split(".")
+    head = parts[0]
+    if len(parts) == 1:
+        if head in sym_imports:
+            return sym_imports[head]
+        return "", head
+    if raw.startswith("urllib.request."):
+        return "urllib.request", parts[-1]
+    if head in mod_aliases:
+        resolved_mod = mod_aliases[head]
+        if len(parts) == 2:
+            return resolved_mod, parts[1]
+        return f"{resolved_mod}.{'.'.join(parts[1:-1])}", parts[-1]
+    if head in sym_imports:
+        mod, sym = sym_imports[head]
+        return f"{mod}.{sym}" if mod else sym, parts[-1]
+    return ".".join(parts[:-1]), parts[-1]
+
+
+def extract_route_info(func: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[str, str, ast.Call] | None:
+    for dec in func.decorator_list:
+        if not isinstance(dec, ast.Call):
+            continue
+        if isinstance(dec.func, ast.Attribute) and dec.func.attr in HTTP_ROUTE_METHODS:
+            method = dec.func.attr.upper()
+            path = ""
+            if dec.args:
+                path = const_str(dec.args[0]) or ""
+            else:
+                path = const_str(get_kwarg(dec, "path")) or ""
+            if method == "API_ROUTE":
+                methods_kw = get_kwarg(dec, "methods")
+                if isinstance(methods_kw, (ast.List, ast.Tuple, ast.Set)) and methods_kw.elts:
+                    first = const_str(methods_kw.elts[0])
+                    if first:
+                        method = first.upper()
+            return method, path, dec
+    return None
+
+
+def iter_body_without_nested_sync_defs(node: ast.AST) -> Iterable[ast.AST]:
+    stack: list[ast.AST] = list(getattr(node, "body", []))
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, ast.FunctionDef):
+            continue
+        if isinstance(cur, ast.Call):
+            fname = dotted_name(cur.func)
+            if fname.endswith("to_thread") or fname.endswith("run_in_executor"):
+                continue
+        yield cur
+        for child in ast.iter_child_nodes(cur):
+            stack.append(child)
+
+
+def collect_router_auth_vars(tree: ast.AST) -> set[str]:
+    protected: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+            if dotted_name(node.value.func).endswith("APIRouter"):
+                deps = get_kwarg(node.value, "dependencies")
+                if deps and _expr_has_auth_hint(deps):
+                    for target in node.targets:
+                        if isinstance(target, ast.Name):
+                            protected.add(target.id)
+    return protected
+
+
+def _expr_has_auth_hint(node: ast.AST) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name):
+            low = sub.id.lower()
+            if any(h in low for h in AUTH_DEPENDENCY_HINTS):
+                return True
+        elif isinstance(sub, ast.Attribute):
+            low = sub.attr.lower()
+            if any(h in low for h in AUTH_DEPENDENCY_HINTS):
+                return True
+    return False
+
+
+def _has_depends_call(node: ast.AST | None) -> bool:
+    if node is None:
+        return False
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call) and dotted_name(sub.func).endswith(("Depends", "Security")):
+            return True
+    return False
+
+
+def _function_param_defaults(func: ast.FunctionDef | ast.AsyncFunctionDef) -> list[tuple[ast.arg, ast.AST | None]]:
+    args = func.args
+    positional = list(args.posonlyargs) + list(args.args)
+    pad = len(positional) - len(args.defaults)
+    pairs: list[tuple[ast.arg, ast.AST | None]] = []
+    for idx, arg in enumerate(positional):
+        default = args.defaults[idx - pad] if idx >= pad else None
+        pairs.append((arg, default))
+    for arg, default in zip(args.kwonlyargs, args.kw_defaults):
+        pairs.append((arg, default))
+    return pairs
+
+
+def _extract_table_indexed_cols(cls: ast.ClassDef) -> set[str]:
+    indexed: set[str] = set()
+    for stmt in cls.body:
+        if isinstance(stmt, ast.Assign):
+            if any(isinstance(t, ast.Name) and t.id == "__table_args__" for t in stmt.targets):
+                for sub in ast.walk(stmt.value):
+                    if isinstance(sub, ast.Call) and dotted_name(sub.func).endswith(("Index", "UniqueConstraint")):
+                        str_args = [const_str(a) for a in sub.args if const_str(a)]
+                        if dotted_name(sub.func).endswith("Index"):
+                            if len(str_args) >= 2 and str_args[1]:
+                                indexed.add(str_args[1])
+                            for a in sub.args[1:2]:
+                                if isinstance(a, ast.Attribute):
+                                    indexed.add(a.attr)
+                        else:
+                            if str_args and str_args[0]:
+                                indexed.add(str_args[0])
+    return indexed
+
+
+def _is_orm_model_class(cls: ast.ClassDef) -> bool:
+    for stmt in cls.body:
+        if isinstance(stmt, ast.Assign):
+            if any(isinstance(t, ast.Name) and t.id == "__tablename__" for t in stmt.targets):
+                return True
+    for base in cls.bases:
+        bname = dotted_name(base)
+        if bname.endswith(("Base", "DeclarativeBase", "SQLModel", "Model")):
+            return True
+    return False
+
+
+def _dict_contains_key_or_text(node: ast.AST | None, needle: str) -> bool:
+    if node is None:
+        return False
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Constant) and isinstance(sub.value, str) and needle in sub.value:
+            return True
+        if isinstance(sub, ast.keyword) and sub.arg and needle in sub.arg:
+            return True
+    return False
+
+
+def _check_rmw_in_function(func: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    has_select_read = False
+    has_for_update = False
+    has_atomic_update_where = False
+    has_integrity_guard = False
+    has_advisory_lock = False
+    has_state_if = False
+    has_mutation = False
+    has_commit_or_flush = False
+
+    for node in ast.walk(func):
+        if isinstance(node, ast.Call):
+            fname = dotted_name(node.func)
+            low = fname.lower()
+            if fname.endswith("with_for_update"):
+                has_for_update = True
+            if low.endswith(("select", "get", "scalar", "scalar_one", "scalar_one_or_none", "first")):
+                if low != "get" or (isinstance(node.func, ast.Attribute) and any(
+                    k in dotted_name(node.func.value).lower() for k in ("db", "session", "sess", "uow")
+                )):
+                    has_select_read = True
+            if low.endswith("commit") or low.endswith("flush"):
+                has_commit_or_flush = True
+            if "advisory" in low or "serializable" in low:
+                has_advisory_lock = True
+            if fname.endswith("where"):
+                chain = dotted_name(node.func.value) if isinstance(node.func, ast.Attribute) else ""
+                if "update" in chain.lower() or any(
+                    isinstance(sub, ast.Call) and dotted_name(sub.func).endswith("update")
+                    for sub in ast.walk(node.func.value)
+                ):
+                    has_atomic_update_where = True
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "add":
+                if any(k in dotted_name(node.func.value).lower() for k in ("db", "session", "sess")):
+                    has_mutation = True
+
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            up = node.value.upper()
+            if "FOR UPDATE" in up or "PG_ADVISORY" in up or "SERIALIZABLE" in up:
+                has_advisory_lock = True
+
+        elif isinstance(node, ast.ExceptHandler):
+            tname = dotted_name(node.type)
+            if "IntegrityError" in tname or "UniqueViolation" in tname or "OperationalError" in tname:
+                has_integrity_guard = True
+            elif isinstance(node.type, ast.Tuple):
+                for elt in node.type.elts:
+                    if "IntegrityError" in dotted_name(elt):
+                        has_integrity_guard = True
+
+        elif isinstance(node, ast.If):
+            for sub in ast.walk(node.test):
+                if isinstance(sub, ast.Attribute) and sub.attr.lower() in RMW_STATE_NAMES:
+                    has_state_if = True
+                elif isinstance(sub, ast.Name) and any(s in sub.id.lower() for s in RMW_STATE_NAMES):
+                    has_state_if = True
+                elif isinstance(sub, ast.Compare):
+                    for sub2 in ast.walk(sub):
+                        if isinstance(sub2, ast.Attribute) and sub2.attr.lower() in RMW_STATE_NAMES:
+                            has_state_if = True
+
+        elif isinstance(node, ast.AugAssign):
+            if isinstance(node.target, ast.Attribute) and node.target.attr.lower() in RMW_STATE_NAMES:
+                has_mutation = True
+
+        elif isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Attribute) and t.attr.lower() in RMW_STATE_NAMES:
+                    has_mutation = True
+
+    if has_for_update or has_integrity_guard or has_advisory_lock:
+        return False
+    if has_atomic_update_where and not has_select_read:
+        return False
+    return has_select_read and has_state_if and has_mutation and has_commit_or_flush
+
+
+def _extract_exception_var_names(tree: ast.AST) -> set[str]:
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ExceptHandler) and node.name:
+            names.add(node.name)
+    return names
+
+
+def _expr_leaks_exception(node: ast.AST, exc_vars: set[str]) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call):
+            fname = dotted_name(sub.func)
+            if fname in {"str", "repr"} and sub.args:
+                arg0 = sub.args[0]
+                if isinstance(arg0, ast.Name) and arg0.id in exc_vars:
+                    return True
+                if isinstance(arg0, ast.Attribute) and isinstance(arg0.value, ast.Name) and arg0.value.id in exc_vars:
+                    return True
+            if fname.endswith(("format_exc", "format_exception", "print_exc")):
+                return True
+        elif isinstance(sub, ast.FormattedValue):
+            val = sub.value
+            if isinstance(val, ast.Name) and val.id in exc_vars:
+                return True
+            if isinstance(val, ast.Attribute) and isinstance(val.value, ast.Name) and val.value.id in exc_vars:
+                return True
+        elif isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name) and sub.value.id in exc_vars:
+            if sub.attr in {"args", "orig", "detail", "pgerror"}:
+                return True
+    return False
+
+
+def _is_pydantic_or_schema_annotation(ann: ast.AST | None) -> bool:
+    if ann is None:
+        return False
+    raw = dotted_name(ann)
+    if not raw:
+        return False
+    base = raw.split(".")[-1]
+    if base in {"dict", "Dict", "Any", "object", "list", "List"}:
+        if isinstance(ann, ast.Subscript):
+            inner = dotted_name(ann.slice).split(".")[-1]
+            if inner and inner[0].isupper() and inner not in {"Any", "Dict", "List"}:
+                return True
+        return False
+    if base in NON_JSON_RESPONSE_CLASSES:
+        return True
+    return bool(base) and base[0].isupper()
+
+
+def _check_dockerfile(root: Path) -> list[Finding]:
+    findings: list[Finding] = []
+    dockerfiles = [
+        p for p in sorted(root.iterdir())
+        if p.is_file() and (p.name == "Dockerfile" or p.name.startswith("Dockerfile."))
+    ]
+    if not dockerfiles:
+        return findings
+
+    root_locations: list[str] = []
+    for df in dockerfiles:
+        lines = read_lines(df)
+        last_from_line = 0
+        non_root_user = False
+        for idx, raw in enumerate(lines, start=1):
+            stripped = raw.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            upper = stripped.upper()
+            if upper.startswith("FROM "):
+                last_from_line = idx
+                non_root_user = False
+            elif upper.startswith("USER "):
+                user_val = stripped.split(None, 1)[1].strip().split(":")[0].strip()
+                if user_val.lower() not in {"root", "0", ""}:
+                    non_root_user = True
+                else:
+                    non_root_user = False
+        if last_from_line > 0 and not non_root_user:
+            root_locations.append(f"{rel_posix(df, root)}:{last_from_line}")
+
+    if root_locations:
+        findings.append(
+            Finding(
+                id="docker-root-user",
+                section="API Security & Ops",
+                level="blocking",
+                title="Dockerfile runs container as root",
+                detail=f"Final build stage has no non-root USER directive: {', '.join(root_locations)}.",
+                fix="Create a dedicated system user (e.g. `adduser --disabled-password appuser`) and switch with `USER appuser` before CMD/ENTRYPOINT.",
+                locations=root_locations,
+            )
+        )
+    else:
+        findings.append(
+            Finding(
+                id="docker-root-user-ok",
+                section="API Security & Ops",
+                level="ok",
+                title="Dockerfile uses non-root user",
+                detail="All inspected Dockerfiles set a non-root USER in their final stage.",
+                fix="",
+            )
+        )
+    return findings
+
+
+def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding]:
+    root = root.resolve()
+    py_files = iter_python_files(root)
+
+    blocking_calls: list[str] = []
+    rmw_suspects: list[str] = []
+    missing_idempotency: list[str] = []
+    global_state_locs: list[str] = []
+
+    missing_expire_on_commit: list[str] = []
+    missing_lazy_raise: list[str] = []
+    bg_task_db_locs: list[str] = []
+    tx_http_locs: list[str] = []
+    engine_missing_critical: list[str] = []
+    engine_missing_pool: list[str] = []
+    unindexed_fk_locs: list[str] = []
+
+    missing_response_model: list[str] = []
+    idor_no_auth: list[str] = []
+    idor_no_owner: list[str] = []
+    unsafe_cors_locs: list[str] = []
+    raw_exc_leaks: list[str] = []
+    missing_http_timeout: list[str] = []
+
+    has_async_sqlalchemy = False
+    has_fastapi_routes = False
+    has_liveness = False
+    has_readiness = False
+    readiness_checks_db = False
+    generic_health_locs: list[str] = []
+
+    parsed_files: list[tuple[Path, str, list[str], ast.Module]] = []
+    for path in py_files:
+        lines = read_lines(path)
+        src = "\n".join(lines)
+        try:
+            tree = ast.parse(src, filename=str(path))
+        except SyntaxError:
+            continue
+        rel = rel_posix(path, root)
+        parsed_files.append((path, rel, lines, tree))
+        if "create_async_engine" in src or "AsyncSession" in src or "async_sessionmaker" in src:
+            has_async_sqlalchemy = True
+
+    for _path, rel, lines, tree in parsed_files:
+        mod_aliases, sym_imports = collect_imports(tree)
+        router_auth_vars = collect_router_auth_vars(tree)
+
+        module_mutables: dict[str, int] = {}
+        for stmt in tree.body:
+            target_name: str | None = None
+            val: ast.AST | None = None
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                target_name = stmt.targets[0].id
+                val = stmt.value
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+                target_name = stmt.target.id
+                val = stmt.value
+            if not target_name or val is None:
+                continue
+            if is_line_allowed(lines, stmt.lineno):
+                continue
+            is_mutable_ctor = isinstance(val, (ast.Dict, ast.List, ast.Set))
+            if isinstance(val, ast.Call):
+                cname = dotted_name(val.func).split(".")[-1]
+                if cname in {"dict", "list", "set", "defaultdict", "Counter", "deque", "TTLCache", "LRUCache"}:
+                    is_mutable_ctor = True
+            if is_mutable_ctor:
+                module_mutables[target_name] = stmt.lineno
+
+        mutated_globals: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Global):
+                        mutated_globals.update(sub.names)
+                    elif isinstance(sub, ast.Subscript) and isinstance(sub.ctx, (ast.Store, ast.Del)):
+                        if isinstance(sub.value, ast.Name) and sub.value.id in module_mutables:
+                            mutated_globals.add(sub.value.id)
+                    elif isinstance(sub, ast.AugAssign) and isinstance(sub.target, ast.Subscript):
+                        if isinstance(sub.target.value, ast.Name) and sub.target.value.id in module_mutables:
+                            mutated_globals.add(sub.target.value.id)
+                    elif isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute):
+                        if isinstance(sub.func.value, ast.Name) and sub.func.value.id in module_mutables:
+                            if sub.func.attr in {"append", "extend", "insert", "pop", "remove", "clear", "add", "update", "setdefault", "discard"}:
+                                mutated_globals.add(sub.func.value.id)
+
+        for var_name, lineno in module_mutables.items():
+            low = var_name.lower()
+            is_hinted = any(h in low for h in GLOBAL_STATE_HINTS)
+            if var_name in mutated_globals or is_hinted:
+                if var_name.isupper() and var_name not in mutated_globals and not any(
+                    k in low for k in ("cache", "rate_limit", "limiter", "session", "store", "in_memory")
+                ):
+                    continue
+                global_state_locs.append(f"{rel}:{lineno} ({var_name})")
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                fname = dotted_name(node.func)
+                base_fname = fname.split(".")[-1]
+                if base_fname == "async_sessionmaker" or (
+                    base_fname == "sessionmaker" and "AsyncSession" in dotted_name(get_kwarg(node, "class_"))
+                ):
+                    if not is_line_allowed(lines, node.lineno):
+                        eoc = get_kwarg(node, "expire_on_commit")
+                        if const_bool(eoc) is not False:
+                            missing_expire_on_commit.append(f"{rel}:{node.lineno}")
+
+                if base_fname == "create_async_engine" and not is_line_allowed(lines, node.lineno):
+                    pre_ping = const_bool(get_kwarg(node, "pool_pre_ping"))
+                    poolclass = dotted_name(get_kwarg(node, "poolclass"))
+                    uses_null_pool = poolclass.endswith("NullPool")
+                    has_pool_size = get_kwarg(node, "pool_size") is not None
+                    has_max_overflow = get_kwarg(node, "max_overflow") is not None
+                    connect_args = get_kwarg(node, "connect_args")
+                    has_stmt_timeout = _dict_contains_key_or_text(connect_args, "statement_timeout") or _dict_contains_key_or_text(connect_args, "command_timeout")
+
+                    crit_missing: list[str] = []
+                    if pre_ping is not True:
+                        crit_missing.append("pool_pre_ping=True")
+                    if not has_stmt_timeout:
+                        crit_missing.append("statement_timeout")
+                    pool_missing: list[str] = []
+                    if not uses_null_pool:
+                        if not has_pool_size:
+                            pool_missing.append("pool_size")
+                        if not has_max_overflow:
+                            pool_missing.append("max_overflow")
+
+                    if crit_missing:
+                        all_missing = crit_missing + pool_missing
+                        engine_missing_critical.append(f"{rel}:{node.lineno} (missing {', '.join(all_missing)})")
+                    elif pool_missing:
+                        engine_missing_pool.append(f"{rel}:{node.lineno} (missing {', '.join(pool_missing)})")
+
+                if base_fname == "add_middleware" and node.args and dotted_name(node.args[0]).endswith("CORSMiddleware"):
+                    if not is_line_allowed(lines, node.lineno):
+                        origins = get_kwarg(node, "allow_origins")
+                        creds = const_bool(get_kwarg(node, "allow_credentials"))
+                        has_star = False
+                        if isinstance(origins, (ast.List, ast.Tuple, ast.Set)):
+                            has_star = any(const_str(e) == "*" for e in origins.elts)
+                        elif const_str(origins) == "*":
+                            has_star = True
+                        if has_star and creds is True:
+                            unsafe_cors_locs.append(f"{rel}:{node.lineno}")
+
+                mod, attr = resolve_call(node, mod_aliases, sym_imports)
+                if not is_line_allowed(lines, node.lineno):
+                    is_standalone_http = (
+                        (mod == "requests" and attr in {"get", "post", "put", "patch", "delete", "head", "options", "request"})
+                        or (mod == "httpx" and attr in {"get", "post", "put", "patch", "delete", "head", "options", "request", "AsyncClient", "Client"})
+                        or (mod == "urllib.request" and attr == "urlopen")
+                    )
+                    if is_standalone_http:
+                        t_kw = get_kwarg(node, "timeout")
+                        has_pos_timeout = (mod == "urllib.request" and len(node.args) >= 3)
+                        if not has_pos_timeout and (t_kw is None or (isinstance(t_kw, ast.Constant) and t_kw.value is None)):
+                            missing_http_timeout.append(f"{rel}:{node.lineno} ({mod}.{attr})")
+
+            if isinstance(node, ast.ClassDef) and _is_orm_model_class(node):
+                table_indexed = _extract_table_indexed_cols(node)
+                for stmt in node.body:
+                    col_name: str | None = None
+                    call: ast.Call | None = None
+                    if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name) and isinstance(stmt.value, ast.Call):
+                        col_name = stmt.targets[0].id
+                        call = stmt.value
+                    elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and isinstance(stmt.value, ast.Call):
+                        col_name = stmt.target.id
+                        call = stmt.value
+                    if call is None or is_line_allowed(lines, call.lineno):
+                        continue
+                    cname = dotted_name(call.func).split(".")[-1]
+                    if cname == "relationship":
+                        lazy_val = const_str(get_kwarg(call, "lazy"))
+                        if lazy_val not in {"raise", "raise_on_sql", "selectin", "joined", "noload", "write_only"}:
+                            missing_lazy_raise.append(f"{rel}:{call.lineno} ({node.name}.{col_name})")
+                    if cname in {"Column", "mapped_column"}:
+                        has_fk = any(
+                            isinstance(sub, ast.Call) and dotted_name(sub.func).split(".")[-1] == "ForeignKey"
+                            for sub in call.args
+                        )
+                        if has_fk:
+                            is_indexed = (
+                                const_bool(get_kwarg(call, "index")) is True
+                                or const_bool(get_kwarg(call, "unique")) is True
+                                or const_bool(get_kwarg(call, "primary_key")) is True
+                                or (col_name in table_indexed)
+                            )
+                            if not is_indexed:
+                                unindexed_fk_locs.append(f"{rel}:{call.lineno} ({node.name}.{col_name})")
+
+            if isinstance(node, (ast.AsyncWith, ast.With)):
+                is_db_begin = False
+                for item in node.items:
+                    ctx = item.context_expr
+                    if isinstance(ctx, ast.Call) and dotted_name(ctx.func).endswith(("begin", "begin_nested")):
+                        is_db_begin = True
+                if is_db_begin:
+                    for sub in ast.walk(node):
+                        if isinstance(sub, ast.Call) and not is_line_allowed(lines, sub.lineno):
+                            mod, attr = resolve_call(sub, mod_aliases, sym_imports)
+                            if (mod in {"httpx", "requests", "aiohttp", "urllib.request"} and attr in TX_HTTP_METHODS | {"urlopen", "AsyncClient", "ClientSession"}) or (
+                                isinstance(sub.func, ast.Attribute)
+                                and attr in {"get", "post", "put", "patch", "delete", "request"}
+                                and any(h in dotted_name(sub.func.value).lower() for h in ("http", "client", "gateway", "stripe", "webhook"))
+                            ):
+                                tx_http_locs.append(f"{rel}:{sub.lineno} ({dotted_name(sub.func)})")
+
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if isinstance(node, ast.AsyncFunctionDef):
+                    for sub in iter_body_without_nested_sync_defs(node):
+                        if isinstance(sub, ast.Call) and not is_line_allowed(lines, sub.lineno):
+                            mod, attr = resolve_call(sub, mod_aliases, sym_imports)
+                            blocked_label: str | None = None
+                            if mod in BLOCKING_SYNC_MODULES and attr in BLOCKING_SYNC_MODULES[mod]:
+                                blocked_label = f"{mod}.{attr}"
+                            elif not mod and attr in BLOCKING_BARE_NAMES:
+                                blocked_label = attr
+                            elif mod == "sqlalchemy" and attr == "create_engine":
+                                blocked_label = "sqlalchemy.create_engine"
+                            elif isinstance(sub.func, ast.Attribute) and sub.func.attr in {"hash", "verify"}:
+                                recv = dotted_name(sub.func.value).lower()
+                                if any(k in recv for k in ("pwd", "passlib", "crypt", "bcrypt", "argon")):
+                                    blocked_label = dotted_name(sub.func)
+                            if blocked_label:
+                                blocking_calls.append(f"{rel}:{sub.lineno} ({blocked_label} in async def {node.name})")
+
+                if not is_line_allowed(lines, node.lineno) and _check_rmw_in_function(node):
+                    rmw_suspects.append(f"{rel}:{node.lineno} ({node.name})")
+
+                is_exc_handler = any(
+                    isinstance(d, ast.Call) and dotted_name(d.func).endswith("exception_handler")
+                    for d in node.decorator_list
+                )
+                exc_vars = _extract_exception_var_names(node)
+                if is_exc_handler and len(node.args.args) >= 2:
+                    exc_vars.add(node.args.args[1].arg)
+                if exc_vars:
+                    for sub in ast.walk(node):
+                        if isinstance(sub, ast.Call) and not is_line_allowed(lines, sub.lineno):
+                            cname = dotted_name(sub.func).split(".")[-1]
+                            if cname in {"JSONResponse", "PlainTextResponse", "HTMLResponse", "HTTPException"}:
+                                if _expr_leaks_exception(sub, exc_vars):
+                                    raw_exc_leaks.append(f"{rel}:{sub.lineno} ({cname} in {node.name})")
+                        elif isinstance(sub, ast.Return) and sub.value is not None and not is_line_allowed(lines, sub.lineno):
+                            if is_exc_handler or extract_route_info(node) is not None:
+                                if _expr_leaks_exception(sub.value, exc_vars):
+                                    raw_exc_leaks.append(f"{rel}:{sub.lineno} (return in {node.name})")
+
+                route = extract_route_info(node)
+                if route is not None:
+                    has_fastapi_routes = True
+                    method, route_path, dec_call = route
+                    norm_path = route_path.rstrip("/") or "/"
+
+                    if norm_path in HEALTH_LIVENESS_PATHS:
+                        has_liveness = True
+                    elif norm_path in HEALTH_READINESS_PATHS:
+                        has_readiness = True
+                        body_src = ast.dump(node)
+                        if any(k in body_src for k in ("execute", "SELECT 1", "select 1", "ping", "connect")):
+                            readiness_checks_db = True
+                    elif norm_path in HEALTH_GENERIC_PATHS:
+                        generic_health_locs.append(f"{rel}:{node.lineno} ({norm_path})")
+
+                    param_pairs = _function_param_defaults(node)
+                    db_params: set[str] = set()
+                    bg_params: set[str] = set()
+                    has_auth_dep = False
+
+                    if isinstance(dec_call.func, ast.Attribute) and isinstance(dec_call.func.value, ast.Name):
+                        if dec_call.func.value.id in router_auth_vars:
+                            has_auth_dep = True
+                    dec_deps = get_kwarg(dec_call, "dependencies")
+                    if dec_deps and _expr_has_auth_hint(dec_deps):
+                        has_auth_dep = True
+
+                    for arg, default in param_pairs:
+                        ann_name = dotted_name(arg.annotation)
+                        if ann_name.endswith("BackgroundTasks") or arg.arg in {"background_tasks", "bg_tasks"}:
+                            bg_params.add(arg.arg)
+                        if ann_name.endswith(("AsyncSession", "Session")) or (
+                            _has_depends_call(default) and any(k in dotted_name(default).lower() for k in ("db", "session", "uow"))
+                        ):
+                            db_params.add(arg.arg)
+                        if (_has_depends_call(default) or _has_depends_call(arg.annotation)) and (
+                            _expr_has_auth_hint(default or arg.annotation) or any(h in arg.arg.lower() for h in AUTH_DEPENDENCY_HINTS)
+                        ):
+                            has_auth_dep = True
+
+                    if bg_params and db_params:
+                        for sub in ast.walk(node):
+                            if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and sub.func.attr == "add_task":
+                                if isinstance(sub.func.value, ast.Name) and sub.func.value.id in bg_params:
+                                    if is_line_allowed(lines, sub.lineno):
+                                        continue
+                                    passed_args = list(sub.args) + [kw.value for kw in sub.keywords]
+                                    for pa in passed_args:
+                                        if isinstance(pa, ast.Name) and pa.id in db_params:
+                                            bg_task_db_locs.append(f"{rel}:{sub.lineno} ({pa.id} -> {sub.func.value.id}.add_task)")
+
+                    if method == "POST" and not is_line_allowed(lines, node.lineno):
+                        combined = f"{route_path} {node.name}".lower()
+                        if any(k in combined for k in CRITICAL_POST_KEYWORDS):
+                            func_dump = ast.dump(node).lower()
+                            has_idemp = any(
+                                k in func_dump
+                                for k in (
+                                    "idempotency",
+                                    "idempotent",
+                                    "integrityerror",
+                                    "on_conflict_do_nothing",
+                                    "on_conflict_do_update",
+                                )
+                            )
+                            if not has_idemp:
+                                missing_idempotency.append(f"{rel}:{node.lineno} (POST {route_path or node.name})")
+
+                    if not is_line_allowed(lines, node.lineno):
+                        status_kw = get_kwarg(dec_call, "status_code")
+                        is_204 = const_int(status_kw) == 204 or "204" in dotted_name(status_kw)
+                        resp_cls = dotted_name(get_kwarg(dec_call, "response_class")).split(".")[-1]
+                        is_health = norm_path in (HEALTH_LIVENESS_PATHS | HEALTH_READINESS_PATHS | HEALTH_GENERIC_PATHS | {"/metrics"})
+                        has_resp_model = get_kwarg(dec_call, "response_model") is not None
+                        if not is_204 and resp_cls not in NON_JSON_RESPONSE_CLASSES and not is_health:
+                            if not has_resp_model and not _is_pydantic_or_schema_annotation(node.returns):
+                                missing_response_model.append(f"{rel}:{node.lineno} ({method} {route_path or node.name})")
+
+                    if method in {"GET", "PUT", "PATCH", "DELETE"} and re.search(r"\{[^}]*id[^}]*\}", route_path, re.IGNORECASE):
+                        if not is_line_allowed(lines, node.lineno):
+                            if not has_auth_dep:
+                                idor_no_auth.append(f"{rel}:{node.lineno} ({method} {route_path})")
+                            else:
+                                body_text = "".join(ast.dump(s) for s in node.body).lower()
+                                has_ownership = any(h in body_text for h in OWNERSHIP_HINTS)
+                                if not has_ownership:
+                                    idor_no_owner.append(f"{rel}:{node.lineno} ({method} {route_path})")
+
+    findings: list[Finding] = []
+
+    if blocking_calls:
+        findings.append(
+            Finding(
+                id="async-blocking-call",
+                section="Concurrency & Event Loop",
+                level="blocking",
+                title="Blocking synchronous call inside async def",
+                detail=f"Synchronous I/O or CPU-heavy calls inside async coroutines stall the event loop for all concurrent users: {', '.join(blocking_calls)}.",
+                fix="Replace with async equivalents (`httpx.AsyncClient`, `asyncio.sleep`) or offload via `await asyncio.to_thread(...)`, or change the route to sync `def`.",
+                locations=blocking_calls,
+            )
+        )
+    else:
+        findings.append(
+            Finding(
+                id="async-blocking-call-ok",
+                section="Concurrency & Event Loop",
+                level="ok",
+                title="No blocking synchronous calls inside async def",
+                detail="All inspected `async def` functions are free of blocking `requests`, `time.sleep`, sync DB, or sync crypto calls.",
+                fix="",
+            )
+        )
+
+    if rmw_suspects:
+        findings.append(
+            Finding(
+                id="rmw-race-condition",
+                section="Concurrency & Event Loop",
+                level="blocking",
+                title="Potential Read-Modify-Write race condition",
+                detail=f"SELECT -> Python if-check -> UPDATE/commit without `with_for_update()`, atomic conditional `UPDATE ... WHERE`, or `IntegrityError` handling: {', '.join(rmw_suspects)}.",
+                fix="Lock the row with `.with_for_update()` inside a transaction, use an atomic `UPDATE ... WHERE balance >= :amount`, or enforce a PostgreSQL `CHECK`/`UNIQUE` constraint and handle `IntegrityError`.",
+                locations=rmw_suspects,
+            )
+        )
+
+    if missing_idempotency:
+        findings.append(
+            Finding(
+                id="post-missing-idempotency",
+                section="Concurrency & Event Loop",
+                level="warning",
+                title="Critical POST endpoint without idempotency protection",
+                detail=f"State-changing creation/payment/booking POST handlers show no `Idempotency-Key` or unique-conflict handling (double-click risk): {', '.join(missing_idempotency)}.",
+                fix="Accept an `Idempotency-Key` header backed by a PostgreSQL unique constraint (or Redis lock + persisted response) and handle `IntegrityError` safely.",
+                locations=missing_idempotency,
+            )
+        )
+
+    if global_state_locs:
+        findings.append(
+            Finding(
+                id="global-mutable-state",
+                section="Concurrency & Event Loop",
+                level="blocking",
+                title="Module-level mutable global state (multi-worker unsafe)",
+                detail=f"In-memory module globals diverge across `--workers > 1` processes and leak memory: {', '.join(global_state_locs)}.",
+                fix="Move shared caches, rate limiters, and session state to Redis or PostgreSQL.",
+                locations=global_state_locs,
+            )
+        )
+
+    if bg_task_db_locs:
+        findings.append(
+            Finding(
+                id="bg-task-db-session",
+                section="PostgreSQL & SQLAlchemy 2.0",
+                level="blocking",
+                title="Request DB session passed to BackgroundTasks",
+                detail=f"`Depends(get_db)` closes the session when the response finishes, causing `Session is closed` errors in background tasks: {', '.join(bg_task_db_locs)}.",
+                fix="Pass only primitive IDs to `background_tasks.add_task(...)` and open a fresh `async with async_session_maker() as db:` inside the background function.",
+                locations=bg_task_db_locs,
+            )
+        )
+
+    if tx_http_locs:
+        findings.append(
+            Finding(
+                id="http-inside-db-tx",
+                section="PostgreSQL & SQLAlchemy 2.0",
+                level="blocking",
+                title="External HTTP call inside open DB transaction",
+                detail=f"Holding a PostgreSQL transaction open across network calls exhausts the connection pool and holds row locks: {', '.join(tx_http_locs)}.",
+                fix="Complete external HTTP calls before starting `async with db.begin():`, or use the transactional outbox pattern.",
+                locations=tx_http_locs,
+            )
+        )
+
+    if concurrency_only:
+        return findings
+
+    if missing_expire_on_commit:
+        findings.append(
+            Finding(
+                id="sessionmaker-expire-on-commit",
+                section="PostgreSQL & SQLAlchemy 2.0",
+                level="blocking",
+                title="async_sessionmaker missing expire_on_commit=False",
+                detail=f"Default `expire_on_commit=True` triggers implicit lazy IO (`MissingGreenlet`) when reading attributes after `commit()`: {', '.join(missing_expire_on_commit)}.",
+                fix="Configure `async_sessionmaker(engine, expire_on_commit=False)`.",
+                locations=missing_expire_on_commit,
+            )
+        )
+
+    if missing_lazy_raise:
+        findings.append(
+            Finding(
+                id="relationship-missing-lazy-raise",
+                section="PostgreSQL & SQLAlchemy 2.0",
+                level="blocking" if has_async_sqlalchemy else "warning",
+                title="SQLAlchemy relationship missing lazy=\"raise\" or eager strategy",
+                detail=f"Default lazy loading causes hidden N+1 queries and `MissingGreenlet` crashes in async SQLAlchemy: {', '.join(missing_lazy_raise)}.",
+                fix="Set `lazy=\"raise\"` on relationships and load explicitly per query with `selectinload(...)` or `joinedload(...)`.",
+                locations=missing_lazy_raise,
+            )
+        )
+
+    if engine_missing_critical:
+        findings.append(
+            Finding(
+                id="async-engine-pool-config",
+                section="PostgreSQL & SQLAlchemy 2.0",
+                level="blocking",
+                title="create_async_engine missing pool_pre_ping or statement_timeout",
+                detail=f"Async engine lacks production resilience settings: {', '.join(engine_missing_critical)}.",
+                fix="Set `pool_pre_ping=True`, explicit `pool_size` / `max_overflow`, and `connect_args={\"server_settings\": {\"statement_timeout\": \"30000\"}}` (or `command_timeout`).",
+                locations=engine_missing_critical,
+            )
+        )
+    elif engine_missing_pool:
+        findings.append(
+            Finding(
+                id="async-engine-pool-sizing",
+                section="PostgreSQL & SQLAlchemy 2.0",
+                level="warning",
+                title="create_async_engine missing explicit pool_size / max_overflow",
+                detail=f"Default pool sizing may not match worker count and PostgreSQL `max_connections`: {', '.join(engine_missing_pool)}.",
+                fix="Set explicit `pool_size` and `max_overflow` sized to `(workers * (pool_size + max_overflow)) < max_connections`.",
+                locations=engine_missing_pool,
+            )
+        )
+
+    if unindexed_fk_locs:
+        findings.append(
+            Finding(
+                id="unindexed-foreign-key",
+                section="PostgreSQL & SQLAlchemy 2.0",
+                level="blocking",
+                title="ForeignKey column without index=True",
+                detail=f"PostgreSQL does not auto-index Foreign Keys, causing sequential scans and lock contention on parent DELETE/UPDATE: {', '.join(unindexed_fk_locs)}.",
+                fix="Add `index=True` on the ForeignKey column or include it as the leading column of a composite `Index(...)` in `__table_args__`.",
+                locations=unindexed_fk_locs,
+            )
+        )
+
+    if missing_response_model:
+        findings.append(
+            Finding(
+                id="missing-response-model",
+                section="API Security & Ops",
+                level="warning",
+                title="Endpoint missing response_model",
+                detail=f"Routes without `response_model` (or a Pydantic return schema) risk leaking sensitive ORM fields such as password hashes or internal flags: {', '.join(missing_response_model)}.",
+                fix="Declare an explicit Pydantic output schema via `response_model=MyResponse` or a typed return annotation `-> MyResponse`.",
+                locations=missing_response_model,
+            )
+        )
+
+    if idor_no_auth:
+        findings.append(
+            Finding(
+                id="idor-missing-auth",
+                section="API Security & Ops",
+                level="blocking",
+                title="Unauthenticated /{id} endpoint (IDOR risk)",
+                detail=f"Object-level route has no authentication dependency (`Depends`): {', '.join(idor_no_auth)}.",
+                fix="Require an authenticated user via `Depends(get_current_user)` (or router-level auth dependency) and scope queries to the caller.",
+                locations=idor_no_auth,
+            )
+        )
+
+    if idor_no_owner:
+        findings.append(
+            Finding(
+                id="idor-missing-ownership",
+                section="API Security & Ops",
+                level="warning",
+                title="/{id} endpoint missing ownership filter (IDOR check)",
+                detail=f"Authenticated object-level route does not visibly filter by `current_user` / `owner_id` / `tenant_id`: {', '.join(idor_no_owner)}.",
+                fix="Verify authorization in the query (e.g. `.where(Item.id == item_id, Item.owner_id == current_user.id)`) or explicit policy check.",
+                locations=idor_no_owner,
+            )
+        )
+
+    if unsafe_cors_locs:
+        findings.append(
+            Finding(
+                id="unsafe-cors-wildcard",
+                section="API Security & Ops",
+                level="blocking",
+                title="Unsafe CORS: allow_origins=['*'] with allow_credentials=True",
+                detail=f"Wildcard origin combined with credentials is invalid per Fetch spec and exposes authenticated endpoints: {', '.join(unsafe_cors_locs)}.",
+                fix="Specify an explicit allowlist of trusted origins from environment configuration when `allow_credentials=True`.",
+                locations=unsafe_cors_locs,
+            )
+        )
+
+    if raw_exc_leaks:
+        findings.append(
+            Finding(
+                id="raw-exception-leak",
+                section="API Security & Ops",
+                level="blocking",
+                title="Raw exception or traceback returned to client",
+                detail=f"Internal exception strings or stack traces leak SQL schemas, hostnames, and secrets: {', '.join(raw_exc_leaks)}.",
+                fix="Log the full exception server-side (`logger.exception(...)`) and return a safe generic error payload with a correlation/request ID.",
+                locations=raw_exc_leaks,
+            )
+        )
+
+    if missing_http_timeout:
+        findings.append(
+            Finding(
+                id="http-missing-timeout",
+                section="API Security & Ops",
+                level="blocking",
+                title="Outbound HTTP call missing explicit timeout",
+                detail=f"Unbounded outbound HTTP calls hang worker tasks indefinitely when upstream stalls: {', '.join(missing_http_timeout)}.",
+                fix="Pass an explicit `timeout=httpx.Timeout(5.0, connect=2.0)` (or numeric seconds) on every outbound HTTP client/call.",
+                locations=missing_http_timeout,
+            )
+        )
+
+    if has_fastapi_routes:
+        if has_liveness and has_readiness and readiness_checks_db:
+            findings.append(
+                Finding(
+                    id="health-endpoints-ok",
+                    section="API Security & Ops",
+                    level="ok",
+                    title="Separate /healthz (liveness) and /readyz (DB readiness) endpoints",
+                    detail="Liveness and DB-verified readiness endpoints are both present.",
+                    fix="",
+                )
+            )
+        elif not has_liveness and not has_readiness and not generic_health_locs:
+            findings.append(
+                Finding(
+                    id="missing-health-endpoints",
+                    section="API Security & Ops",
+                    level="blocking",
+                    title="Missing /healthz and /readyz health endpoints",
+                    detail="No liveness (`/healthz`) or DB readiness (`/readyz`) endpoint was found for orchestrator probes.",
+                    fix="Add lightweight `/healthz` (process alive, no DB call) and `/readyz` (executes `SELECT 1` against PostgreSQL and returns 503 on failure).",
+                )
+            )
+        else:
+            missing_parts = []
+            if not has_liveness:
+                missing_parts.append("/healthz (liveness)")
+            if not has_readiness:
+                missing_parts.append("/readyz (readiness)")
+            elif not readiness_checks_db:
+                missing_parts.append("DB connectivity check in /readyz")
+            findings.append(
+                Finding(
+                    id="incomplete-health-separation",
+                    section="API Security & Ops",
+                    level="warning",
+                    title="Health endpoints do not separate /healthz and DB-backed /readyz",
+                    detail=f"Missing: {', '.join(missing_parts)}." + (f" Found generic health route(s): {', '.join(generic_health_locs)}." if generic_health_locs else ""),
+                    fix="Keep `/healthz` dependency-free for container liveness restarts and `/readyz` executing `SELECT 1` for load-balancer traffic gating.",
+                    locations=generic_health_locs,
+                )
+            )
+
+    findings.extend(_check_dockerfile(root))
+    return findings
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="AST audit for FastAPI + PostgreSQL + SQLAlchemy 2.0 projects")
+    parser.add_argument("project", type=Path, help="Path to the FastAPI project root")
+    parser.add_argument("--concurrency-only", action="store_true", help="Only run concurrency & transaction checks")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Print findings as JSON")
+    args = parser.parse_args(argv)
+
+    if not args.project.exists():
+        print(f"Error: project path does not exist: {args.project}", file=sys.stderr)
+        return 2
+
+    findings = audit_project(args.project, concurrency_only=args.concurrency_only)
+    if args.as_json:
+        print(json.dumps([f.to_dict() for f in findings], indent=2))
+    else:
+        for f in findings:
+            icon = {"blocking": "❌", "warning": "⚠️", "manual": "📝", "ok": "✅"}.get(f.level, "•")
+            print(f"{icon} [{f.section}] {f.title}: {f.detail}")
+
+    has_blocking = any(f.level == "blocking" for f in findings)
+    return 1 if has_blocking else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

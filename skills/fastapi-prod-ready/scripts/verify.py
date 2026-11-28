@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""Run backend verification gates (optional ruff/pytest + forbidden + full AST & migration report)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+from backend_report import collect_all_findings, compute_verdict, detect_stack, render_backend_report
+from migration_audit import render_markdown as render_migration_md
+
+
+def _run_optional_tool(cmd: list[str], cwd: Path, label: str) -> tuple[bool | None, str]:
+    exe = shutil.which(cmd[0])
+    if exe is None:
+        return None, f"{label}: skipped (`{cmd[0]}` not installed in PATH)"
+    proc = subprocess.run([exe, *cmd[1:]], cwd=str(cwd), capture_output=True, text=True, check=False)
+    if proc.returncode == 0:
+        return True, f"{label}: passed"
+    snippet = (proc.stdout + "\n" + proc.stderr).strip().splitlines()[:6]
+    summary = " | ".join(line.strip() for line in snippet if line.strip())
+    return False, f"{label}: failed (exit {proc.returncode}) — {summary}"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run FastAPI production-readiness verification gates")
+    parser.add_argument("project", nargs="?", type=Path, default=Path("."), help="Target project directory (default: .)")
+    parser.add_argument("--skip-tests", action="store_true", help="Skip running pytest")
+    parser.add_argument("--skip-migrations", action="store_true", help="Skip migration checks")
+    parser.add_argument("--url", type=str, default=None, help="Optional running endpoint URL for live concurrency probe")
+    parser.add_argument("--out", type=Path, default=None, help="Output report directory")
+    parser.add_argument("--no-fail", action="store_true", help="Always exit 0")
+    args = parser.parse_args(argv)
+
+    root = args.project.resolve()
+    if not root.exists():
+        print(f"Error: project path does not exist: {root}", file=sys.stderr)
+        return 2
+
+    out_dir = args.out.resolve() if args.out is not None else (root / "reports" / "fastapi-prod-ready")
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    gate_notes: list[str] = []
+    gate_failed = False
+
+    ruff_ok, ruff_note = _run_optional_tool(["ruff", "check", "."], root, "ruff check")
+    gate_notes.append(ruff_note)
+    if ruff_ok is False:
+        gate_failed = True
+
+    if args.skip_tests:
+        gate_notes.append("pytest: skipped (`--skip-tests`)")
+    elif not ((root / "tests").is_dir() or any(root.glob("test_*.py"))):
+        gate_notes.append("pytest: skipped (no test files found)")
+    else:
+        pytest_ok, pytest_note = _run_optional_tool(["pytest", "-q"], root, "pytest")
+        gate_notes.append(pytest_note)
+        if pytest_ok is False:
+            gate_failed = True
+
+    stack = detect_stack(root)
+    findings, mig_findings, forbidden_counts = collect_all_findings(root, skip_migrations=args.skip_migrations)
+    verdict = compute_verdict(findings)
+
+    report_md = render_backend_report(root, stack, findings, gate_notes=gate_notes)
+    (out_dir / "BACKEND_REPORT.md").write_text(report_md, encoding="utf-8")
+
+    payload = {
+        "project": root.name,
+        "verdict": verdict,
+        "stack": stack,
+        "gates": gate_notes,
+        "counts": {
+            "blocking": sum(1 for f in findings if f.level == "blocking"),
+            "warning": sum(1 for f in findings if f.level == "warning"),
+            "manual": sum(1 for f in findings if f.level == "manual"),
+            "ok": sum(1 for f in findings if f.level == "ok"),
+        },
+        "forbidden": forbidden_counts,
+        "items": [f.to_dict() for f in findings],
+    }
+    (out_dir / "findings.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    if not args.skip_migrations:
+        (out_dir / "MIGRATION_REPORT.md").write_text(render_migration_md(root, mig_findings), encoding="utf-8")
+
+    if args.url:
+        probe_script = Path(__file__).resolve().parent / "concurrency_probe.py"
+        proc = subprocess.run(
+            [sys.executable, str(probe_script), "--project", str(root), "--url", args.url, "--out", str(out_dir), "--no-fail"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        gate_notes.append(f"concurrency_probe ({args.url}): wrote CONCURRENCY_REPORT.md (exit {proc.returncode})")
+
+    for note in gate_notes:
+        print(f"• {note}")
+    badge = {"NOT READY": "❌ NOT READY", "ALMOST READY": "⚠️ ALMOST READY", "READY": "✅ READY"}[verdict]
+    print(f"{badge} — report: {out_dir / 'BACKEND_REPORT.md'}")
+
+    if (payload["counts"]["blocking"] > 0 or gate_failed) and not args.no_fail:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

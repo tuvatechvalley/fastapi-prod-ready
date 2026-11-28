@@ -1,0 +1,4 @@
+[project]
+name = "migration-bad-fixture"
+version = "0.1.0"
+dependencies = ["fastapi", "sqlalchemy", "alembic"]

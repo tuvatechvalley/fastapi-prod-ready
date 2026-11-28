@@ -1,0 +1,104 @@
+{
+  "verdict": "NOT READY",
+  "args": ["--skip-migrations"],
+  "must": [
+    {
+      "title": "async_sessionmaker missing expire_on_commit=False",
+      "level": "blocking",
+      "detail_contains": "app/main.py"
+    },
+    {
+      "title": "create_async_engine missing pool_pre_ping or statement_timeout",
+      "level": "blocking",
+      "detail_contains": "pool_pre_ping=True"
+    },
+    {
+      "title": "SQLAlchemy relationship missing lazy=\"raise\" or eager strategy",
+      "level": "blocking",
+      "detail_contains": "User.invoices"
+    },
+    {
+      "title": "ForeignKey column without index=True",
+      "level": "blocking",
+      "detail_contains": "Invoice.owner_id"
+    },
+    {
+      "title": "Endpoint missing response_model",
+      "level": "warning",
+      "detail_contains": "/api/users/{user_id}"
+    },
+    {
+      "title": "Unauthenticated /{id} endpoint (IDOR risk)",
+      "level": "blocking",
+      "detail_contains": "/api/users/{user_id}"
+    },
+    {
+      "title": "/{id} endpoint missing ownership filter (IDOR check)",
+      "level": "warning",
+      "detail_contains": "/api/invoices/{invoice_id}"
+    },
+    {
+      "title": "Unsafe CORS: allow_origins=['*'] with allow_credentials=True",
+      "level": "blocking",
+      "detail_contains": "app/main.py"
+    },
+    {
+      "title": "Raw exception or traceback returned to client",
+      "level": "blocking",
+      "detail_contains": "leaky_handler"
+    },
+    {
+      "title": "Outbound HTTP call missing explicit timeout",
+      "level": "blocking",
+      "detail_contains": "httpx.AsyncClient"
+    },
+    {
+      "title": "Missing /healthz and /readyz health endpoints",
+      "level": "blocking"
+    },
+    {
+      "title": "Dockerfile runs container as root",
+      "level": "blocking",
+      "detail_contains": "Dockerfile"
+    },
+    {
+      "title": "Committed .env or private key file in repository",
+      "level": "blocking",
+      "detail_contains": ".env"
+    },
+    {
+      "title": "Hardcoded secret or database credential in source code",
+      "level": "blocking",
+      "detail_contains": "app/main.py"
+    },
+    {
+      "title": "TLS certificate verification disabled (verify=False)",
+      "level": "blocking",
+      "detail_contains": "app/main.py"
+    },
+    {
+      "title": "Dynamic SQL string interpolation (SQL injection risk)",
+      "level": "blocking",
+      "detail_contains": "app/main.py"
+    },
+    {
+      "title": "Raw print() calls in application code",
+      "level": "warning",
+      "detail_contains": "app/main.py"
+    },
+    {
+      "title": "Potential token, password, or PII written to logs",
+      "level": "warning",
+      "detail_contains": "app/main.py"
+    },
+    {
+      "title": "Silenced exception block (except: pass)",
+      "level": "warning",
+      "detail_contains": "app/main.py"
+    }
+  ],
+  "forbidden": {
+    "blocking": 5,
+    "warnings": 3
+  }
+}

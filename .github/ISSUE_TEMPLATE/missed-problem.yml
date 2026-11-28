@@ -1,0 +1,29 @@
+name: Missed problem
+description: A real concurrency bug, PostgreSQL lock, or security leak the audit did not catch
+title: "[Missed] <what happened>"
+labels: ["missed"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What went wrong in production or staging
+      description: e.g. double-spend under 10 concurrent users, Alembic locked writes during deploy, session closed in background task
+    validations:
+      required: true
+  - type: textarea
+    id: cause
+    attributes:
+      label: Root cause and fix
+      description: Short post-mortem (1-3 sentences)
+    validations:
+      required: true
+  - type: textarea
+    id: snippet
+    attributes:
+      label: Minimal reproduction snippet (remove any secrets)
+      render: python
+  - type: dropdown
+    id: general
+    attributes:
+      label: Could this happen in other FastAPI + PostgreSQL projects?
+      options: ["Yes, it is a general pitfall", "Not sure", "No, specific to this project"]

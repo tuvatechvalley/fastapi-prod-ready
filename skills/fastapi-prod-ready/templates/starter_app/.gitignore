@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+reports/fastapi-prod-ready/
+.env
+.env.*
+!.env.example
+*.pem
+*.key

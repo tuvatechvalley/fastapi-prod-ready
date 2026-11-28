@@ -1,0 +1,41 @@
+{
+  "verdict": "NOT READY",
+  "args": ["--skip-migrations"],
+  "must": [
+    {
+      "title": "Blocking synchronous call inside async def",
+      "level": "blocking",
+      "detail_contains": "time.sleep",
+      "detail_not_contains": "sync_report"
+    },
+    {
+      "title": "Potential Read-Modify-Write race condition",
+      "level": "blocking",
+      "detail_contains": "create_payment"
+    },
+    {
+      "title": "Critical POST endpoint without idempotency protection",
+      "level": "warning",
+      "detail_contains": "/api/payments"
+    },
+    {
+      "title": "Module-level mutable global state (multi-worker unsafe)",
+      "level": "blocking",
+      "detail_contains": "RATE_LIMIT_CACHE"
+    },
+    {
+      "title": "Request DB session passed to BackgroundTasks",
+      "level": "blocking",
+      "detail_contains": "background_tasks.add_task"
+    },
+    {
+      "title": "External HTTP call inside open DB transaction",
+      "level": "blocking",
+      "detail_contains": "client.post"
+    }
+  ],
+  "forbidden": {
+    "blocking": 0,
+    "warnings": 0
+  }
+}

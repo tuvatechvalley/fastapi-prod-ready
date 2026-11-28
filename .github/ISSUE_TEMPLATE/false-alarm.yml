@@ -1,0 +1,36 @@
+name: False alarm
+description: The audit flagged valid, safe backend code
+title: "[False alarm] <check title>"
+labels: ["false-alarm"]
+body:
+  - type: input
+    id: check
+    attributes:
+      label: Check title (copy from the report)
+      placeholder: "e.g. Blocking synchronous call inside async def"
+    validations:
+      required: true
+  - type: textarea
+    id: finding
+    attributes:
+      label: The finding (copy the lines from BACKEND_REPORT.md / CONCURRENCY_REPORT.md / MIGRATION_REPORT.md)
+      render: markdown
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why it is a false alarm
+      description: e.g. "This function is a sync def worker helper", "Concurrency is protected by a DB UNIQUE constraint"
+    validations:
+      required: true
+  - type: textarea
+    id: snippet
+    attributes:
+      label: Minimal code snippet (remove any secrets or proprietary logic)
+      render: python
+  - type: input
+    id: python
+    attributes:
+      label: Python & FastAPI / SQLAlchemy versions
+      placeholder: "Python 3.12, FastAPI 0.115, SQLAlchemy 2.0"

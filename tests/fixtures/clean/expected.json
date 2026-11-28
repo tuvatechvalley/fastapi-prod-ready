@@ -1,0 +1,48 @@
+{
+  "verdict": "READY",
+  "must": [
+    {
+      "title": "No blocking synchronous calls inside async def",
+      "level": "ok"
+    },
+    {
+      "title": "Separate /healthz (liveness) and /readyz (DB readiness) endpoints",
+      "level": "ok"
+    },
+    {
+      "title": "Dockerfile uses non-root user",
+      "level": "ok"
+    },
+    {
+      "title": "Index migrations use CONCURRENTLY safely",
+      "level": "ok"
+    }
+  ],
+  "must_not": [
+    {"title": "Blocking synchronous call inside async def"},
+    {"title": "Potential Read-Modify-Write race condition"},
+    {"title": "Critical POST endpoint without idempotency protection"},
+    {"title": "Module-level mutable global state (multi-worker unsafe)"},
+    {"title": "async_sessionmaker missing expire_on_commit=False"},
+    {"title": "SQLAlchemy relationship missing lazy=\"raise\" or eager strategy"},
+    {"title": "Request DB session passed to BackgroundTasks"},
+    {"title": "External HTTP call inside open DB transaction"},
+    {"title": "create_async_engine missing pool_pre_ping or statement_timeout"},
+    {"title": "ForeignKey column without index=True"},
+    {"title": "Endpoint missing response_model"},
+    {"title": "Unauthenticated /{id} endpoint (IDOR risk)"},
+    {"title": "/{id} endpoint missing ownership filter (IDOR check)"},
+    {"title": "Unsafe CORS: allow_origins=['*'] with allow_credentials=True"},
+    {"title": "Raw exception or traceback returned to client"},
+    {"title": "Outbound HTTP call missing explicit timeout"},
+    {"title": "Index creation/drop without CONCURRENTLY"},
+    {"title": "Migration missing lock_timeout / statement_timeout"},
+    {"title": "Empty or non-reversible downgrade()"},
+    {"title": "Raw print() calls in application code"},
+    {"title": "Potential token, password, or PII written to logs"}
+  ],
+  "forbidden": {
+    "blocking": 0,
+    "warnings": 0
+  }
+}

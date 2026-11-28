@@ -1,0 +1,46 @@
+{
+  "verdict": "NOT READY",
+  "must": [
+    {
+      "title": "Index creation/drop without CONCURRENTLY",
+      "level": "blocking",
+      "detail_contains": "0002_bad_changes.py"
+    },
+    {
+      "title": "postgresql_concurrently=True without autocommit_block()",
+      "level": "warning",
+      "detail_contains": "0003_no_autocommit.py"
+    },
+    {
+      "title": "NOT NULL column change without safe server_default / expand-contract",
+      "level": "blocking",
+      "detail_contains": "orders.currency"
+    },
+    {
+      "title": "Destructive or table-rewriting migration operation",
+      "level": "blocking",
+      "detail_contains": "op.drop_column"
+    },
+    {
+      "title": "Migration missing lock_timeout / statement_timeout",
+      "level": "blocking",
+      "detail_contains": "0002_bad_changes.py",
+      "detail_not_contains": "0003_no_autocommit.py"
+    },
+    {
+      "title": "Empty or non-reversible downgrade()",
+      "level": "blocking",
+      "detail_contains": "0002_bad_changes.py"
+    },
+    {
+      "title": "ForeignKey column without index=True",
+      "level": "blocking",
+      "detail_contains": "Payment.order_id",
+      "detail_not_contains": "Payment.customer_id"
+    }
+  ],
+  "forbidden": {
+    "blocking": 0,
+    "warnings": 0
+  }
+}

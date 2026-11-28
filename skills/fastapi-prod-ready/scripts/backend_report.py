@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""Unified pre-production backend report generator for FastAPI + PostgreSQL projects."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from ast_audit import Finding, audit_project
+from check_forbidden import scan_forbidden
+from migration_audit import audit_migrations, render_markdown as render_migration_md
+
+
+def detect_stack(root: Path) -> dict[str, object]:
+    dep_text = ""
+    for fname in ("pyproject.toml", "requirements.txt", "requirements-dev.txt", "Pipfile", "setup.cfg"):
+        p = root / fname
+        if p.is_file():
+            dep_text += "\n" + p.read_text(encoding="utf-8", errors="replace").lower()
+
+    has_alembic = (root / "alembic").is_dir() or (root / "migrations").is_dir() or (root / "alembic.ini").is_file()
+    has_dockerfile = (root / "Dockerfile").is_file() or any(root.glob("Dockerfile.*"))
+    return {
+        "fastapi": "fastapi" in dep_text,
+        "sqlalchemy": "sqlalchemy" in dep_text,
+        "asyncpg": "asyncpg" in dep_text or "psycopg" in dep_text,
+        "alembic": has_alembic or "alembic" in dep_text,
+        "pydantic_settings": "pydantic-settings" in dep_text or "pydantic_settings" in dep_text,
+        "dockerfile": has_dockerfile,
+        "dependency_file": next((f for f in ("pyproject.toml", "requirements.txt", "Pipfile") if (root / f).is_file()), "none"),
+    }
+
+
+def collect_all_findings(root: Path, *, skip_migrations: bool = False) -> tuple[list[Finding], list[Finding], dict[str, int]]:
+    ast_findings = audit_project(root)
+    forbidden_findings, forb_blocking, forb_warnings = scan_forbidden(root)
+    mig_findings: list[Finding] = [] if skip_migrations else audit_migrations(root)
+
+    seen_ids: set[str] = set()
+    combined: list[Finding] = []
+    for item in ast_findings + mig_findings + forbidden_findings:
+        if item.id in seen_ids:
+            continue
+        seen_ids.add(item.id)
+        combined.append(item)
+
+    forbidden_counts = {"blocking": forb_blocking, "warnings": forb_warnings}
+    return combined, mig_findings, forbidden_counts
+
+
+def compute_verdict(findings: list[Finding]) -> str:
+    if any(f.level == "blocking" for f in findings):
+        return "NOT READY"
+    if any(f.level == "warning" for f in findings):
+        return "ALMOST READY"
+    return "READY"
+
+
+def render_backend_report(
+    root: Path,
+    stack: dict[str, object],
+    findings: list[Finding],
+    gate_notes: list[str] | None = None,
+) -> str:
+    blocking = [f for f in findings if f.level == "blocking"]
+    warnings = [f for f in findings if f.level == "warning"]
+    manual = [f for f in findings if f.level == "manual"]
+    ok = [f for f in findings if f.level == "ok"]
+
+    verdict = compute_verdict(findings)
+    badge = {"NOT READY": "❌ NOT READY", "ALMOST READY": "⚠️ ALMOST READY", "READY": "✅ READY"}[verdict]
+
+    lines = [
+        "# Backend Production-Readiness Report",
+        "",
+        f"- **Project:** `{root.name}`",
+        f"- **Verdict:** **{badge}**",
+        f"- **Counts:** ❌ {len(blocking)} blocking · ⚠️ {len(warnings)} warning · 📝 {len(manual)} manual · ✅ {len(ok)} ok",
+        f"- **Detected Stack:** dependency file=`{stack['dependency_file']}`, FastAPI=`{stack['fastapi']}`, SQLAlchemy=`{stack['sqlalchemy']}`, async PG driver=`{stack['asyncpg']}`, Alembic=`{stack['alembic']}`, Dockerfile=`{stack['dockerfile']}`",
+        "",
+    ]
+
+    if gate_notes:
+        lines.append("## Quality Gates")
+        lines.append("")
+        for note in gate_notes:
+            lines.append(f"- {note}")
+        lines.append("")
+
+    for heading, icon, items in (
+        ("Blocking (must fix before production)", "❌", blocking),
+        ("Warnings (recommended hardening)", "⚠️", warnings),
+        ("Manual verification required", "📝", manual),
+        ("Passed checks", "✅", ok),
+    ):
+        if not items:
+            continue
+        lines.append(f"## {icon} {heading}")
+        lines.append("")
+        for item in items:
+            lines.append(f"### [{item.section}] {item.title}")
+            lines.append(f"- **Details:** {item.detail}")
+            if item.fix:
+                lines.append(f"- **Fix:** {item.fix}")
+            lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Generate BACKEND_REPORT.md and findings.json for a FastAPI project")
+    parser.add_argument("project", type=Path, help="Path to FastAPI backend project")
+    parser.add_argument("--out", type=Path, default=None, help="Output folder (default: <project>/reports/fastapi-prod-ready)")
+    parser.add_argument("--skip-migrations", action="store_true", help="Skip Alembic/SQL migration checks")
+    parser.add_argument("--no-fail", action="store_true", help="Always exit 0 even when blocking issues exist")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Print findings.json to stdout")
+    args = parser.parse_args(argv)
+
+    root = args.project.resolve()
+    if not root.exists():
+        print(f"Error: project path does not exist: {root}", file=sys.stderr)
+        return 2
+
+    out_dir = args.out.resolve() if args.out is not None else (root / "reports" / "fastapi-prod-ready")
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    stack = detect_stack(root)
+    findings, mig_findings, forbidden_counts = collect_all_findings(root, skip_migrations=args.skip_migrations)
+    verdict = compute_verdict(findings)
+
+    report_md = render_backend_report(root, stack, findings)
+    (out_dir / "BACKEND_REPORT.md").write_text(report_md, encoding="utf-8")
+
+    payload = {
+        "project": root.name,
+        "verdict": verdict,
+        "stack": stack,
+        "counts": {
+            "blocking": sum(1 for f in findings if f.level == "blocking"),
+            "warning": sum(1 for f in findings if f.level == "warning"),
+            "manual": sum(1 for f in findings if f.level == "manual"),
+            "ok": sum(1 for f in findings if f.level == "ok"),
+        },
+        "forbidden": forbidden_counts,
+        "items": [f.to_dict() for f in findings],
+    }
+    (out_dir / "findings.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    if not args.skip_migrations:
+        (out_dir / "MIGRATION_REPORT.md").write_text(render_migration_md(root, mig_findings), encoding="utf-8")
+
+    if args.as_json:
+        print(json.dumps(payload, indent=2))
+    else:
+        badge = {"NOT READY": "❌ NOT READY", "ALMOST READY": "⚠️ ALMOST READY", "READY": "✅ READY"}[verdict]
+        print(f"{badge} — wrote {out_dir / 'BACKEND_REPORT.md'} and {out_dir / 'findings.json'}")
+        print(
+            f"Counts: {payload['counts']['blocking']} blocking, "
+            f"{payload['counts']['warning']} warning, "
+            f"{payload['counts']['manual']} manual, "
+            f"{payload['counts']['ok']} ok"
+        )
+
+    if payload["counts"]["blocking"] > 0 and not args.no_fail:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
