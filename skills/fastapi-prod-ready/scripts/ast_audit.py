@@ -199,6 +199,27 @@ HEALTH_LIVENESS_PATHS = {"/healthz", "/livez", "/health/live", "/health/liveness
 HEALTH_READINESS_PATHS = {"/readyz", "/health/ready", "/health/readiness"}
 HEALTH_GENERIC_PATHS = {"/health", "/ping", "/status"}
 
+# Router prefixes that can sit in front of a generic health path: /api, /v1, /api/v2 …
+_API_VERSION_PREFIX_RE = re.compile(r"^(?:/api)?(?:/v\d+)?$")
+
+
+def _health_path_matches(path: str, candidates: set[str], *, generic: bool = False) -> bool:
+    """True if `path` is one of `candidates`, also behind a router prefix.
+
+    `/api/v1/healthz` is a liveness probe. Distinctive names (`/healthz`,
+    `/readyz`, `/health/live` …) match after any prefix; generic names
+    (`/status`, `/ping`) only after an `/api` / `/vN` prefix, so
+    `/orders/{id}/status` is not mistaken for a health check.
+    """
+    if path in candidates:
+        return True
+    for cand in candidates:
+        if path.endswith(cand):
+            prefix = path[: -len(cand)]
+            if not generic or _API_VERSION_PREFIX_RE.match(prefix):
+                return True
+    return False
+
 BLOCKING_SYNC_MODULES = {
     "requests": {"get", "post", "put", "patch", "delete", "head", "options", "request", "Session"},
     "time": {"sleep"},
@@ -959,7 +980,9 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
                     has_stmt_timeout = _dict_contains_key_or_text(connect_args, "statement_timeout") or _dict_contains_key_or_text(connect_args, "command_timeout")
 
                     crit_missing: list[str] = []
-                    if pre_ping is not True:
+                    # NullPool opens a fresh connection per checkout (PgBouncer setups),
+                    # so there is no stale pooled connection to ping.
+                    if pre_ping is not True and not uses_null_pool:
                         crit_missing.append("pool_pre_ping=True")
                     if not has_stmt_timeout:
                         crit_missing.append("statement_timeout")
@@ -1107,14 +1130,14 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
                     method, route_path, dec_call = route
                     norm_path = route_path.rstrip("/") or "/"
 
-                    if norm_path in HEALTH_LIVENESS_PATHS:
+                    if _health_path_matches(norm_path, HEALTH_LIVENESS_PATHS):
                         has_liveness = True
-                    elif norm_path in HEALTH_READINESS_PATHS:
+                    elif _health_path_matches(norm_path, HEALTH_READINESS_PATHS):
                         has_readiness = True
                         body_src = ast.dump(node)
                         if any(k in body_src for k in ("execute", "SELECT 1", "select 1", "ping", "connect")):
                             readiness_checks_db = True
-                    elif norm_path in HEALTH_GENERIC_PATHS:
+                    elif _health_path_matches(norm_path, HEALTH_GENERIC_PATHS, generic=True):
                         generic_health_locs.append(f"{rel}:{node.lineno} ({norm_path})")
 
                     param_pairs = _function_param_defaults(node)

@@ -2,6 +2,13 @@
 
 Versions follow [semantic versioning](https://semver.org). While the version is `0.x`, check titles and severities may evolve based on real-world backend feedback.
 
+## Unreleased
+
+- Routes report their full path including the `APIRouter(prefix=...)`; `Annotated[AsyncSession, Depends(...)]` aliases (`db: DB`) count as DB sessions; PgBouncer / transaction-pooler guide.
+- Health endpoints behind a router prefix (`/api/v1/healthz`) are recognised again. Generic names (`/status`, `/ping`) only count directly or behind `/api` / `/vN`, so `/orders/{id}/status` is not a health check.
+- `create_async_engine(poolclass=NullPool)` no longer asks for `pool_pre_ping` (no pooled connection to ping).
+- PgBouncer guide: `NullPool`, unique `prepared_statement_name_func`, and `command_timeout` instead of `server_settings` `statement_timeout` (PgBouncer rejects unknown startup parameters).
+
 ## 0.1.1 — 2026-11-28
 
 Fixes from running 0.1.0 on five real FastAPI backends, where about half of the blocking findings were false alarms.

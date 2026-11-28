@@ -123,3 +123,21 @@ async def safe_bg_ping(bg: BackgroundTasks, user: CurrentUser, db: DB) -> dict:
 
 app.include_router(korumali)
 app.include_router(odeme_router)
+
+
+# DECOY: health probes on a prefixed router are still /healthz and /readyz.
+saglik = APIRouter(prefix="/api/v1")
+
+
+@saglik.get("/healthz", response_model=dict)
+async def healthz() -> dict:
+    return {"ok": True}
+
+
+@saglik.get("/readyz", response_model=dict)
+async def readyz(db: DB) -> dict:
+    await db.execute("SELECT 1")
+    return {"ok": True}
+
+
+app.include_router(saglik)

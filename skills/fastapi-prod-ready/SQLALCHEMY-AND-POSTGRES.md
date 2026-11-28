@@ -37,15 +37,26 @@ Example: 4 workers × `(10 + 10)` = 80 connections (< PostgreSQL default 100, le
 
 ### PgBouncer / Supabase / Neon (Transaction-Mode Poolers)
 
-When connecting through a transaction-mode pooler (PgBouncer `pool_mode = transaction`, Supabase Supavisor, Neon `-pooler` endpoints, or AWS RDS Proxy), `asyncpg`'s per-connection prepared-statement cache collides across multiplexed transactions and fails under concurrent load with `DuplicatePreparedStatementError` or `InvalidSQLStatementNameError`. Disable statement caching in `connect_args`:
+When connecting through a transaction-mode pooler (PgBouncer `pool_mode = transaction`, Supabase Supavisor, Neon `-pooler` endpoints), consecutive transactions of one client land on different server connections. `asyncpg`'s prepared statements (cached, and named in numeric order) then collide and fail under concurrent load with `DuplicatePreparedStatementError` or `InvalidSQLStatementNameError`. The SQLAlchemy asyncpg docs recommend `NullPool` (the pooler already pools), unique statement names, and no statement caches:
 
 ```python
-connect_args={
-    "statement_cache_size": 0,
-    "prepared_statement_cache_size": 0,
-    "server_settings": {"statement_timeout": "30000"},
-}
+from uuid import uuid4
+
+from sqlalchemy.pool import NullPool
+
+engine = create_async_engine(
+    settings.database_url,          # the pooler's host/port
+    poolclass=NullPool,             # let PgBouncer do the pooling
+    connect_args={
+        "statement_cache_size": 0,              # asyncpg cache
+        "prepared_statement_cache_size": 0,     # SQLAlchemy asyncpg dialect cache
+        "prepared_statement_name_func": lambda: f"__asyncpg_{uuid4()}__",
+        "command_timeout": 30,                  # client-side query timeout (seconds)
+    },
+)
 ```
+
+Do **not** pass `server_settings={"statement_timeout": ...}` here: PgBouncer rejects startup parameters it does not track (only `application_name`, `search_path`, `TimeZone` … by default), so the connection fails unless the admin adds them to `ignore_startup_parameters`. Use `command_timeout` as above, or set the timeout on the database role: `ALTER ROLE app_user SET statement_timeout = '30s';`. With `NullPool`, `pool_pre_ping` / `pool_size` / `max_overflow` do not apply; size the pool in PgBouncer (`default_pool_size`) instead.
 
 ## 2. `expire_on_commit=False`
 

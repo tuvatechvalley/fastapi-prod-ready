@@ -26,7 +26,30 @@ SCRIPTS = ROOT / "skills" / "fastapi-prod-ready" / "scripts"
 FIXTURES_DIR = ROOT / "tests" / "fixtures"
 
 sys.path.insert(0, str(SCRIPTS))
+import ast_audit  # noqa: E402
 import concurrency_probe  # noqa: E402
+
+
+def check_health_paths() -> list[str]:
+    """Health probes behind a router prefix still count; business routes do not."""
+    live, ready, generic = ast_audit.HEALTH_LIVENESS_PATHS, ast_audit.HEALTH_READINESS_PATHS, ast_audit.HEALTH_GENERIC_PATHS
+    match = ast_audit._health_path_matches
+    cases = [
+        ("/healthz", live, False, True),
+        ("/api/v1/healthz", live, False, True),
+        ("/internal/readyz", ready, False, True),
+        ("/api/v1/health/ready", ready, False, True),
+        ("/health", generic, True, True),
+        ("/api/v2/status", generic, True, True),
+        ("/orders/{order_id}/status", generic, True, False),
+        ("/games/ping", generic, True, False),
+        ("/statuses", generic, True, False),
+    ]
+    return [
+        f"health path {path!r} matched={not want}, expected {want}"
+        for path, cands, is_generic, want in cases
+        if match(path, cands, generic=is_generic) != want
+    ]
 
 
 def run_fixture(fixture_dir: Path) -> tuple[int, list[str]]:
@@ -453,6 +476,17 @@ def main(argv: list[str] | None = None) -> int:
             print(f"FAIL  {fdir.name}")
             for p in problems:
                 print("      - " + p.replace("\n", "\n        "))
+
+    if not selected or "health" in selected:
+        total_checks += 1
+        problems = check_health_paths()
+        if not problems:
+            print("PASS  health")
+        else:
+            failed += 1
+            print("FAIL  health")
+            for p in problems:
+                print(f"      - {p}")
 
     if not selected or "git" in selected:
         total_checks += 1

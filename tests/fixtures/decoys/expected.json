@@ -101,11 +101,24 @@
       "level": "blocking",
       "detail_contains": "db -> bg.add_task",
       "detail_not_contains": "user -> bg.add_task"
+    },
+    {
+      "title": "Separate /healthz (liveness) and /readyz (DB readiness) endpoints",
+      "level": "ok"
     }
   ],
   "must_not": [
     {
       "title": "Dynamic SQL string interpolation (SQL injection risk)"
+    },
+    {
+      "title": "Missing /healthz and /readyz health endpoints"
+    },
+    {
+      "title": "create_async_engine missing pool_pre_ping or statement_timeout"
+    },
+    {
+      "title": "create_async_engine missing explicit pool_size / max_overflow"
     }
   ],
   "forbidden": {
