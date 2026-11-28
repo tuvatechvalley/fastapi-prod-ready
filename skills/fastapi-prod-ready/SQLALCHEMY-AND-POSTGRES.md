@@ -35,6 +35,18 @@ AsyncSessionLocal = async_sessionmaker(
 
 Example: 4 workers × `(10 + 10)` = 80 connections (< PostgreSQL default 100, leaving 20 for migrations/ops). Use PgBouncer in transaction mode when scaling replicas horizontally.
 
+### PgBouncer / Supabase / Neon (Transaction-Mode Poolers)
+
+When connecting through a transaction-mode pooler (PgBouncer `pool_mode = transaction`, Supabase Supavisor, Neon `-pooler` endpoints, or AWS RDS Proxy), `asyncpg`'s per-connection prepared-statement cache collides across multiplexed transactions and fails under concurrent load with `DuplicatePreparedStatementError` or `InvalidSQLStatementNameError`. Disable statement caching in `connect_args`:
+
+```python
+connect_args={
+    "statement_cache_size": 0,
+    "prepared_statement_cache_size": 0,
+    "server_settings": {"statement_timeout": "30000"},
+}
+```
+
 ## 2. `expire_on_commit=False`
 
 With the default `expire_on_commit=True`, accessing `user.id` after `await db.commit()` triggers an implicit lazy SQL query that crashes with `sqlalchemy.exc.MissingGreenlet` inside `async def`. Always set `expire_on_commit=False`.

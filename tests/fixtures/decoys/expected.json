@@ -89,6 +89,18 @@
       "level": "blocking",
       "detail_contains": "legacy_consent_at",
       "detail_not_contains": "events.counter"
+    },
+    {
+      "title": "Critical POST endpoint without idempotency protection",
+      "level": "warning",
+      "detail_contains": "/payments/",
+      "detail_not_contains": "/ping"
+    },
+    {
+      "title": "Request DB session passed to BackgroundTasks",
+      "level": "blocking",
+      "detail_contains": "db -> bg.add_task",
+      "detail_not_contains": "user -> bg.add_task"
     }
   ],
   "must_not": [

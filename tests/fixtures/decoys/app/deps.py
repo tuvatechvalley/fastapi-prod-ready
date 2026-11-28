@@ -13,3 +13,11 @@ def aktif_kullanici() -> str:
 
 # Auth carried by a type alias, used in another module as `user: CurrentUser`.
 CurrentUser = Annotated[str, Depends(get_current_user)]
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+async def get_db() -> AsyncSession:
+    raise NotImplementedError
+
+# DB session carried by an Annotated alias whose name does not end with 'Session'.
+DB = Annotated[AsyncSession, Depends(get_db)]

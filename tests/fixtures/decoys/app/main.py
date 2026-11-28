@@ -2,10 +2,10 @@ import asyncio
 
 import httpx
 import requests
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from app.deps import CurrentUser, aktif_kullanici
+from app.deps import DB, CurrentUser, aktif_kullanici
 from app.errors import AppError, TutarHatasi
 from slowapi.errors import RateLimitExceeded
 
@@ -98,4 +98,28 @@ def fetch_rates() -> dict:
     return requests.get("https://example.com/rates").json()
 
 
+
+odeme_router = APIRouter(prefix="/payments", dependencies=[Depends(aktif_kullanici)])
+
+
+async def _bg_audit(arg: object) -> None:
+    _ = arg
+
+
+# REAL: router prefix makes this POST /payments/ (critical payment route without idempotency),
+# and `db: DB` is an Annotated[AsyncSession, Depends(get_db)] alias passed into BackgroundTasks.
+@odeme_router.post("/", response_model=dict)
+async def create_charge(bg: BackgroundTasks, db: DB) -> dict:
+    bg.add_task(_bg_audit, db)
+    return {"ok": True}
+
+
+# DECOY: passing primitive user string (not DB session) to BackgroundTasks on a non-critical route.
+@korumali.post("/ping", response_model=dict)
+async def safe_bg_ping(bg: BackgroundTasks, user: CurrentUser, db: DB) -> dict:
+    _ = db
+    bg.add_task(_bg_audit, user)
+    return {"ok": True}
+
 app.include_router(korumali)
+app.include_router(odeme_router)

@@ -376,7 +376,10 @@ def resolve_call(
     return ".".join(parts[:-1]), parts[-1]
 
 
-def extract_route_info(func: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[str, str, ast.Call] | None:
+def extract_route_info(
+    func: ast.FunctionDef | ast.AsyncFunctionDef,
+    router_prefixes: dict[str, str] | None = None,
+) -> tuple[str, str, ast.Call] | None:
     for dec in func.decorator_list:
         if not isinstance(dec, ast.Call):
             continue
@@ -387,6 +390,13 @@ def extract_route_info(func: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[st
                 path = const_str(dec.args[0]) or ""
             else:
                 path = const_str(get_kwarg(dec, "path")) or ""
+            if router_prefixes and isinstance(dec.func.value, ast.Name):
+                prefix = router_prefixes.get(dec.func.value.id, "")
+                if prefix:
+                    if not path or path == "/":
+                        path = f"{prefix}{path}"
+                    else:
+                        path = f"{prefix}/{path.lstrip('/')}"
             if method == "API_ROUTE":
                 methods_kw = get_kwarg(dec, "methods")
                 if isinstance(methods_kw, (ast.List, ast.Tuple, ast.Set)) and methods_kw.elts:
@@ -425,6 +435,22 @@ def collect_router_auth_vars(tree: ast.AST) -> set[str]:
     return protected
 
 
+def collect_router_prefixes(tree: ast.AST) -> dict[str, str]:
+    """Map APIRouter variable names in a module to their declared `prefix` string."""
+    prefixes: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+            if dotted_name(node.value.func).endswith("APIRouter"):
+                pref = const_str(get_kwarg(node.value, "prefix"))
+                if pref:
+                    clean_pref = "/" + pref.strip("/") if pref.strip("/") else ""
+                    if clean_pref:
+                        for target in node.targets:
+                            if isinstance(target, ast.Name):
+                                prefixes[target.id] = clean_pref
+    return prefixes
+
+
 def _expr_has_auth_hint(node: ast.AST) -> bool:
     for sub in ast.walk(node):
         if isinstance(sub, ast.Name):
@@ -461,6 +487,36 @@ def collect_auth_aliases(py_files: list[Path]) -> set[str]:
                 continue
             if isinstance(value, ast.Subscript) and dotted_name(value.value).endswith("Annotated"):
                 if _has_depends_call(value) and _expr_has_auth_hint(value):
+                    aliases.add(target.id)
+    return aliases
+
+
+def collect_db_aliases(py_files: list[Path]) -> set[str]:
+    """Names bound to `Annotated[AsyncSession | Session, Depends(...)]` anywhere in the
+    project, e.g. `DB = Annotated[AsyncSession, Depends(get_db)]` used as `db: DB`."""
+    aliases: set[str] = set()
+    for path in py_files:
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+        except (SyntaxError, ValueError):
+            continue
+        for node in ast.walk(tree):
+            target: ast.AST | None = None
+            value: ast.AST | None = None
+            if isinstance(node, ast.Assign) and len(node.targets) == 1:
+                target, value = node.targets[0], node.value
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                target, value = node.target, node.value
+            elif hasattr(ast, "TypeAlias") and isinstance(node, ast.TypeAlias):
+                target, value = node.name, node.value
+            if not isinstance(target, ast.Name) or value is None:
+                continue
+            if isinstance(value, ast.Subscript) and dotted_name(value.value).endswith("Annotated"):
+                dump_low = ast.dump(value).lower()
+                if "asyncsession" in dump_low or (
+                    _has_depends_call(value)
+                    and any(k in dump_low for k in ("get_db", "get_session", "db_session", "veritabani"))
+                ):
                     aliases.add(target.id)
     return aliases
 
@@ -779,6 +835,7 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
     root = root.resolve()
     py_files = iter_python_files(root)
     auth_aliases = collect_auth_aliases(py_files)
+    db_aliases = collect_db_aliases(py_files)
     safe_exceptions = collect_project_exceptions(py_files) | CLIENT_FACING_EXCEPTIONS
 
     blocking_calls: list[str] = []
@@ -824,6 +881,7 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
     for _path, rel, lines, tree in parsed_files:
         mod_aliases, sym_imports = collect_imports(tree)
         router_auth_vars = collect_router_auth_vars(tree)
+        router_prefixes = collect_router_prefixes(tree)
 
         module_mutables: dict[str, int] = {}
         mutable_annotations: dict[str, str] = {}
@@ -1043,7 +1101,7 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
                                 if _expr_leaks_exception(sub.value, exc_vars):
                                     raw_exc_leaks.append(f"{rel}:{sub.lineno} (return in {node.name})")
 
-                route = extract_route_info(node)
+                route = extract_route_info(node, router_prefixes)
                 if route is not None:
                     has_fastapi_routes = True
                     method, route_path, dec_call = route
@@ -1075,8 +1133,10 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
                         ann_name = dotted_name(arg.annotation)
                         if ann_name.endswith("BackgroundTasks") or arg.arg in {"background_tasks", "bg_tasks"}:
                             bg_params.add(arg.arg)
-                        if ann_name.endswith(("AsyncSession", "Session")) or (
-                            _has_depends_call(default) and any(k in dotted_name(default).lower() for k in ("db", "session", "uow"))
+                        if (
+                            ann_name.endswith(("AsyncSession", "Session"))
+                            or ann_name.split(".")[-1] in db_aliases
+                            or (_has_depends_call(default) and any(k in dotted_name(default).lower() for k in ("db", "session", "uow", "veritabani")))
                         ):
                             db_params.add(arg.arg)
                         if (_has_depends_call(default) or _has_depends_call(arg.annotation)) and (
