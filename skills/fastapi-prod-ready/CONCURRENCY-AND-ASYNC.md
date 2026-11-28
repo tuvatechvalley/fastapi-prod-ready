@@ -52,14 +52,18 @@ await db.commit()
 
 ### Safe Pattern B — Pessimistic row lock (`SELECT ... FOR UPDATE`)
 
+Note: When an earlier dependency (such as `get_current_user`) queries the same `AsyncSession`, SQLAlchemy 2.0 autobegin has already opened a transaction — calling `async with db.begin():` then raises `InvalidRequestError: A transaction is already begun`. Rely on autobegin + `await db.commit()` (or open a dedicated `async with AsyncSessionLocal.begin() as tx:`):
+
 ```python
-async with db.begin():
-    account = await db.scalar(
-        select(Account).where(Account.id == account_id).with_for_update()
-    )
-    if account is None or account.balance < amount:
-        raise HTTPException(status_code=409, detail="Insufficient funds")
-    account.balance -= amount
+account = await db.scalar(
+    select(Account)
+    .where(Account.id == account_id, Account.owner_id == current_user.id)
+    .with_for_update()
+)
+if account is None or account.balance < amount:
+    raise HTTPException(status_code=409, detail="Insufficient funds")
+account.balance -= amount
+await db.commit()
 ```
 
 ### Safe Pattern C — Database `UNIQUE` / `CHECK` constraint + `IntegrityError`

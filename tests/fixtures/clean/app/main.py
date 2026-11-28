@@ -10,6 +10,7 @@ Docstring decoys that AST must ignore:
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import logging
 import os
 
@@ -100,7 +101,13 @@ async def get_current_user():
     return User(id=1)
 
 
-app = FastAPI()
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    yield
+    await engine.dispose()
+
+
+app = FastAPI(lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -124,7 +131,10 @@ async def healthz() -> HealthOut:
 
 @app.get("/readyz", response_model=HealthOut)
 async def readyz(db: AsyncSession = Depends(get_db)) -> HealthOut:
-    await db.execute(text("SELECT 1"))
+    try:
+        await db.execute(text("SELECT 1"))
+    except Exception:
+        raise HTTPException(status_code=503, detail="Database unavailable")
     return HealthOut(status="ready")
 
 
@@ -183,17 +193,19 @@ async def withdraw(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> Account:
-    _ = idempotency_key
     await asyncio.to_thread(bcrypt.checkpw, pin.encode(), b"$2b$12$dummyhash")
-    async with db.begin():
-        account = await db.scalar(
-            select(Account)
-            .where(Account.id == account_id, Account.owner_id == current_user.id)
-            .with_for_update()
-        )
-        if account is None or account.balance < amount:
-            raise HTTPException(status_code=409, detail="Insufficient balance")
-        account.balance -= amount
+    account = await db.scalar(
+        select(Account)
+        .where(Account.id == account_id, Account.owner_id == current_user.id)
+        .with_for_update()
+    )
+    if account is None or account.balance < amount:
+        raise HTTPException(status_code=409, detail="Insufficient balance")
+    existing = await db.scalar(select(Order).where(Order.idempotency_key == idempotency_key))
+    if existing is not None:
+        return account
+    account.balance -= amount
+    await db.commit()
     return account
 
 

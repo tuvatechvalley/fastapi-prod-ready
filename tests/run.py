@@ -408,6 +408,10 @@ async def _run_live_probe_self_test() -> list[str]:
                 order_counter += 1
                 status = "201 Created"
                 body = json.dumps({"id": order_counter}).encode("utf-8")
+            elif path == "/orders-large" and method == "POST":
+                order_counter += 1
+                status = "201 Created"
+                body = json.dumps({"padding": "x" * 400, "id": order_counter}).encode("utf-8")
             else:
                 body = b'{"status":"ok"}'
 
@@ -451,6 +455,19 @@ async def _run_live_probe_self_test() -> list[str]:
             f.id == "live-double-click-duplicate" for f in idemp_findings
         ):
             problems.append(f"live probe failed to detect double-click duplicate creation: {idemp}")
+
+        # Large (>256 byte) JSON response must still parse `id` and catch duplicates (P0.2)
+        _, _, idemp_lg, idemp_lg_findings = await concurrency_probe.run_live_probe(
+            f"{base}/orders-large",
+            [2],
+            method="POST",
+            body=b'{"item":1}',
+            idempotency_check=True,
+        )
+        if not (idemp_lg and idemp_lg.duplicate_created) or not any(
+            f.id == "live-double-click-duplicate" for f in idemp_lg_findings
+        ):
+            problems.append(f"live probe failed to detect duplicate on >256-byte JSON response: {idemp_lg}")
     finally:
         server.close()
         await server.wait_closed()

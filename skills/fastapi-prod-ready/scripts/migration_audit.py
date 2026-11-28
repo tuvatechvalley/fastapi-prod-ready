@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -47,13 +48,17 @@ def _find_migration_py_files(root: Path) -> tuple[list[Path], Path | None]:
 
 def _find_sql_files(root: Path) -> list[Path]:
     sql_files: list[Path] = []
-    for path in sorted(root.rglob("*.sql")):
-        parts = set(path.relative_to(root).parts)
-        if parts & SKIP_DIRS:
-            continue
-        if "tests" in parts or "test" in parts:
-            continue
-        sql_files.append(path)
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=lambda _: None):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and d not in {"test", "tests"})
+        cur = Path(dirpath)
+        for name in sorted(filenames):
+            if name.endswith(".sql"):
+                p = cur / name
+                try:
+                    if p.is_file():
+                        sql_files.append(p)
+                except OSError:
+                    continue
     return sql_files
 
 
@@ -208,6 +213,8 @@ def audit_migrations(root: Path, *, since: str | None = None) -> list[Finding]:
     backfilled_not_null: list[str] = []
     missing_timeouts: list[str] = []
     empty_downgrades: list[str] = []
+    null_drop_constraints: list[str] = []
+    blocking_fks: list[str] = []
 
     for mf in mig_files:
         lines = read_lines(mf)
@@ -227,14 +234,18 @@ def audit_migrations(root: Path, *, since: str | None = None) -> list[Finding]:
                 elif stmt.name == "downgrade":
                     downgrade_fn = stmt
 
-        if downgrade_fn is not None and not is_line_allowed(lines, downgrade_fn.lineno):
-            if _is_empty_body(downgrade_fn.body):
-                empty_downgrades.append(f"{rel}:{downgrade_fn.lineno}")
+        if downgrade_fn is not None:
+            for dnode in ast.walk(downgrade_fn):
+                if isinstance(dnode, ast.Call) and dotted_name(dnode.func) == "op.drop_constraint" and not is_line_allowed(lines, dnode.lineno):
+                    cname_arg = dnode.args[0] if dnode.args else get_kwarg(dnode, "constraint_name")
+                    if isinstance(cname_arg, ast.Constant) and cname_arg.value is None:
+                        null_drop_constraints.append(f"{rel}:{dnode.lineno} (downgrade op.drop_constraint(None, ...))")
 
         if upgrade_fn is None:
             continue
 
         created_tables: set[str] = set()
+        has_any_ddl = False
         has_ddl_requiring_lock = False
         has_lock_timeout = env_has_lock
         has_stmt_timeout = env_has_stmt
@@ -263,6 +274,19 @@ def audit_migrations(root: Path, *, since: str | None = None) -> list[Finding]:
                 tables = _updated_tables(node.args[0])
                 if tables:
                     backfills.append((node.lineno, tables))
+            if fname in {
+                "op.create_table",
+                "op.drop_table",
+                "op.add_column",
+                "op.drop_column",
+                "op.alter_column",
+                "op.create_index",
+                "op.drop_index",
+                "op.create_foreign_key",
+                "op.drop_constraint",
+                "op.rename_table",
+            }:
+                has_any_ddl = True
             if fname == "op.create_table" and node.args:
                 tname = const_str(node.args[0])
                 if tname:
@@ -322,11 +346,25 @@ def audit_migrations(root: Path, *, since: str | None = None) -> list[Finding]:
                     else:
                         unsafe_add_not_null.append(f"{rel}:{node.lineno} (alter_column nullable=False on {target}.{col})")
 
+            elif fname == "op.drop_constraint":
+                has_ddl_requiring_lock = True
+                cname_arg = node.args[0] if node.args else get_kwarg(node, "constraint_name")
+                if isinstance(cname_arg, ast.Constant) and cname_arg.value is None:
+                    null_drop_constraints.append(f"{rel}:{node.lineno} (upgrade op.drop_constraint(None, ...))")
+
+            elif fname == "op.create_foreign_key":
+                src_tbl = const_str(node.args[1]) if len(node.args) >= 2 else const_str(get_kwarg(node, "source_table"))
+                if not (src_tbl and src_tbl in created_tables):
+                    has_ddl_requiring_lock = True
+                    blocking_fks.append(f"{rel}:{node.lineno} (op.create_foreign_key on {src_tbl or 'table'})")
+
             elif fname == "op.execute" and node.args:
                 raw_sql = const_str(node.args[0])
                 if raw_sql is None and isinstance(node.args[0], ast.Call) and dotted_name(node.args[0].func).endswith("text") and node.args[0].args:
                     raw_sql = const_str(node.args[0].args[0])
                 if raw_sql:
+                    if re.search(r"\b(?:CREATE|ALTER|DROP)\s+(?:TABLE|INDEX|CONSTRAINT|TYPE|UNIQUE)\b", raw_sql, re.IGNORECASE):
+                        has_any_ddl = True
                     _scan_sql_text(
                         raw_sql,
                         rel,
@@ -336,6 +374,10 @@ def audit_migrations(root: Path, *, since: str | None = None) -> list[Finding]:
                         destructive_ops,
                         table_rewrites,
                     )
+
+        if downgrade_fn is not None and has_any_ddl and not is_line_allowed(lines, downgrade_fn.lineno):
+            if _is_empty_body(downgrade_fn.body):
+                empty_downgrades.append(f"{rel}:{downgrade_fn.lineno}")
 
         if has_ddl_requiring_lock and not (has_lock_timeout and has_stmt_timeout) and not is_line_allowed(lines, upgrade_fn.lineno):
             missing = []
@@ -489,6 +531,32 @@ def audit_migrations(root: Path, *, since: str | None = None) -> list[Finding]:
                 )
             )
 
+        if null_drop_constraints:
+            findings.append(
+                Finding(
+                    id="migration-null-drop-constraint",
+                    section="Migrations & Zero-Downtime",
+                    level="blocking",
+                    title="Alembic op.drop_constraint(None, ...) fails on PostgreSQL",
+                    detail=f"Autogenerated `op.drop_constraint(None, ...)` crashes on PostgreSQL because constraint names are mandatory: {', '.join(null_drop_constraints)}.",
+                    fix="Set an explicit naming convention on SQLAlchemy `MetaData(naming_convention=...)` and pass the real constraint name.",
+                    locations=null_drop_constraints,
+                )
+            )
+
+        if blocking_fks:
+            findings.append(
+                Finding(
+                    id="migration-blocking-fk",
+                    section="Migrations & Zero-Downtime",
+                    level="warning",
+                    title="op.create_foreign_key() locks both tables on PostgreSQL",
+                    detail=f"Adding a validated Foreign Key to an existing table acquires `SHARE ROW EXCLUSIVE` locks on both parent and child tables while scanning: {', '.join(blocking_fks)}.",
+                    fix="Add the Foreign Key with `NOT VALID` first, then run `ALTER TABLE ... VALIDATE CONSTRAINT ...` in a separate step.",
+                    locations=blocking_fks,
+                )
+            )
+
         if empty_downgrades:
             findings.append(
                 Finding(
@@ -496,7 +564,7 @@ def audit_migrations(root: Path, *, since: str | None = None) -> list[Finding]:
                     section="Migrations & Zero-Downtime",
                     level="warning",
                     title="Empty or non-reversible downgrade()",
-                    detail=f"Migration cannot be rolled back cleanly during a failed release: {', '.join(empty_downgrades)}.",
+                    detail=f"DDL migration cannot be rolled back cleanly during a failed release: {', '.join(empty_downgrades)}.",
                     fix="Implement the inverse DDL operations in `downgrade()` and test `alembic upgrade head && alembic downgrade -1` in CI.",
                     locations=empty_downgrades,
                 )

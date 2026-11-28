@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.auth import CurrentUser, get_current_user
 from app.config import settings
 from app.db import engine, get_db
-from app.models import Account, Order
+from app.models import Account, Order, Withdrawal
 from app.schemas import AccountOut, HealthOut, OrderCreate, OrderOut, WithdrawIn
 
 logger = logging.getLogger(__name__)
@@ -63,7 +63,11 @@ async def healthz() -> HealthOut:
 
 @app.get("/readyz", response_model=HealthOut)
 async def readyz(db: AsyncSession = Depends(get_db)) -> HealthOut:
-    await db.execute(text("SELECT 1"))
+    try:
+        await db.execute(text("SELECT 1"))
+    except Exception:
+        logger.exception("Readiness check failed")
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Database unavailable")
     return HealthOut(status="ready")
 
 
@@ -112,16 +116,44 @@ async def withdraw(
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> Account:
-    _ = idempotency_key
-    async with db.begin():
-        account = await db.scalar(
-            select(Account)
-            .where(Account.id == account_id, Account.owner_id == current_user.id)
-            .with_for_update()
+    # Works cleanly with SQLAlchemy 2.0 autobegin even when get_current_user queries the DB.
+    account = await db.scalar(
+        select(Account)
+        .where(Account.id == account_id, Account.owner_id == current_user.id)
+        .with_for_update()
+    )
+    if account is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found")
+
+    existing_tx = await db.scalar(
+        select(Withdrawal).where(
+            Withdrawal.owner_id == current_user.id,
+            Withdrawal.idempotency_key == idempotency_key,
         )
-        if account is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found")
-        if account.balance < payload.amount:
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Insufficient balance")
-        account.balance -= payload.amount
+    )
+    if existing_tx is not None:
+        return account
+
+    if account.balance < payload.amount:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Insufficient balance")
+
+    db.add(
+        Withdrawal(
+            owner_id=current_user.id,
+            account_id=account.id,
+            idempotency_key=idempotency_key,
+            amount=payload.amount,
+        )
+    )
+    account.balance -= payload.amount
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        refreshed = await db.scalar(
+            select(Account).where(Account.id == account_id, Account.owner_id == current_user.id)
+        )
+        if refreshed is not None:
+            return refreshed
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Duplicate withdrawal request")
     return account

@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import os
 import re
 import subprocess
 import sys
@@ -18,6 +19,7 @@ from ast_audit import (
     const_str,
     dotted_name,
     get_kwarg,
+    is_cli_or_seed_file,
     is_line_allowed,
     iter_python_files,
     read_lines,
@@ -176,16 +178,20 @@ def scan_forbidden(root: Path) -> tuple[list[Finding], int, int]:
     sensitive_logs: list[str] = []
     empty_excepts: list[str] = []
 
-    for path in sorted(root.rglob("*")):
-        if not path.is_file():
-            continue
-        parts = set(path.relative_to(root).parts)
-        if parts & SKIP_DIRS:
-            continue
-        name = path.name
-        is_env = (name == ".env" or (name.startswith(".env.") and not name.endswith((".example", ".sample", ".template"))))
-        is_priv_key = name.endswith((".pem", ".key", ".p12"))
-        if is_env or is_priv_key:
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=lambda _: None):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        cur_dir = Path(dirpath)
+        for name in sorted(filenames):
+            is_env = (name == ".env" or (name.startswith(".env.") and not name.endswith((".example", ".sample", ".template"))))
+            is_priv_key = name.endswith((".pem", ".key", ".p12"))
+            if not (is_env or is_priv_key):
+                continue
+            path = cur_dir / name
+            try:
+                if not path.is_file():
+                    continue
+            except OSError:
+                continue
             state = _git_state(root, path)
             if state == "tracked":
                 env_files.append(rel_posix(path, root))
@@ -203,6 +209,7 @@ def scan_forbidden(root: Path) -> tuple[list[Finding], int, int]:
 
         main_guard_lines = _collect_main_guard_lines(tree)
         jwt_names = _jwt_module_aliases(tree)
+        is_cli = is_cli_or_seed_file(rel, tree)
 
         for node in ast.walk(tree):
             if isinstance(node, (ast.Assign, ast.AnnAssign)):
@@ -241,7 +248,7 @@ def scan_forbidden(root: Path) -> tuple[list[Finding], int, int]:
                                 hardcoded_secrets.append(f"{rel}:{node.lineno} ({label})")
                                 break
 
-                if fname == "print" and node.lineno not in main_guard_lines:
+                if fname == "print" and not is_cli and node.lineno not in main_guard_lines:
                     raw_prints.append(f"{rel}:{node.lineno}")
 
                 jwt_problem = _jwt_decode_problem(node, fname, jwt_names)

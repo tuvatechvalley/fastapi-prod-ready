@@ -2,8 +2,32 @@
 
 Versions follow [semantic versioning](https://semver.org). While the version is `0.x`, check titles and severities may evolve based on real-world backend feedback.
 
-## Unreleased
+## 0.2.0 — 2026-11-28
 
+Major accuracy, resilience, and starter-template release incorporating real-world audits across production FastAPI + PostgreSQL backends (including 104-migration / 45+ endpoint apps).
+
+### P0 Resilience & Starter Template Fixes
+- `check_forbidden.py`, `ast_audit.py`, and `migration_audit.py`: switched directory walking to `os.walk(..., followlinks=False, onerror=...)` with `SKIP_DIRS` pruning and `except OSError`, preventing crashes on Windows NTFS junctions, symlinks, and unreadable folders.
+- `concurrency_probe.py`: stores up to 64 KB of response text on `ProbeSample` so idempotency JSON parsing no longer fails silently on responses larger than 256 bytes.
+- `templates/starter_app/` & `CONCURRENCY-AND-ASYNC.md`: replaced dummy `_ = idempotency_key` in `withdraw()` with a real `Withdrawal` table (`UniqueConstraint("owner_id", "idempotency_key")`), scoped `Order` idempotency per user, updated `withdraw()` to work with SQLAlchemy 2.0 autobegin (avoiding `InvalidRequestError: A transaction is already begun`), added `try/except -> 503` on `/readyz`, and added `poolclass=pool.NullPool` + `run_migrations_offline()` to `alembic/env.py`.
+
+### P1 Recall Upgrades (AST & Migrations)
+- **2-pass blocking helper detection (`ast_audit.py`):** catches sync helpers (e.g. `security.verify_password` wrapping `bcrypt.checkpw`) called directly inside `async def` without `asyncio.to_thread`.
+- **1-hop CORS variable & `BaseSettings` wildcard detection:** resolves `origins = ... else ["*"]` and flags `BaseSettings` fields defaulting CORS origins to `*`.
+- **SQLAlchemy 2.0 `autobegin` HTTP-in-tx detection:** catches outbound HTTP calls sitting between DB reads/writes and `await db.commit()` even without an explicit `async with db.begin():`.
+- **`slowapi.Limiter` hygiene:** warns on in-memory `Limiter(...)` without Redis `storage_uri` and warns when `Limiter(...)` is instantiated but neither `SlowAPIMiddleware` nor `@limiter.limit(...)` is active.
+- **Check-then-insert & domain RMW:** expands `RMW_STATE_NAMES` (`xp`, `streak`, `score`, `level`) and flags `SELECT -> if None: db.add(...) -> commit()` without `IntegrityError` / `ON CONFLICT`.
+- **Upload & disk safety:** warns on unbounded `await file.read()` on `UploadFile` and flags `Path.rglob/glob/iterdir` inside `async def`.
+- **Real idempotency, `/readyz` 503 & `lifespan`:** ignores dummy `_ = idempotency_key` discards, warns when `/readyz` lacks `try/except` / `503`, and warns when `FastAPI(...)` apps with a DB engine omit `lifespan` + `engine.dispose()`.
+- **Alembic PostgreSQL hazards (`migration_audit.py`):** blocks on `op.drop_constraint(None, ...)` (crashes on PostgreSQL) and warns on `op.create_foreign_key(...)` against existing tables (`NOT VALID` + `VALIDATE CONSTRAINT`).
+
+### P2 False-Positive Reductions
+- **RBAC Admin/Editor IDOR filter:** skips `idor-missing-ownership` on routes protected by privileged role dependencies (`Admin`, `Editor`, `Staff`, `Superuser`, `Moderator`, `Yonetici`).
+- **`create_async_engine(..., **_kwargs)` unpacking:** resolves 1-hop dict variables passed via `**kwargs`.
+- **CLI / seed script context:** skips `async-blocking-call` and `raw-print-calls` in standalone CLI/seed scripts with no FastAPI routes.
+- **Data-only migrations:** excludes migrations with zero DDL in `upgrade()` from `Empty or non-reversible downgrade()` warnings.
+
+### Included from Unreleased
 - Agent skill directories (`.agents/`, `.claude/`, `.cursor/`, `.gemini/`, `.codex/`, `.windsurf/`, `fastapi-prod-ready/`) are now in `SKIP_DIRS`, so an installed skill copy never audits its own scripts or starter template.
 - `check_forbidden.py` now inspects type-annotated assignments (`ast.AnnAssign` and Pydantic `Field(default=...)`), catching hardcoded passwords in `BaseSettings` classes (`FIRST_ADMIN_PASSWORD: str = "..."`).
 - `ast_audit.py` flags synchronous SQLAlchemy `Session` parameters, `db.query(...)`, and synchronous file I/O (`open()`, `shutil.copyfileobj`, `Path.read_bytes/write_bytes`) inside `async def` functions, checks sync `create_engine` pool/timeout settings, and distinguishes `psycopg2` from async `psycopg`/`asyncpg`.

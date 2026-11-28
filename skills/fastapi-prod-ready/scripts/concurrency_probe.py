@@ -24,6 +24,7 @@ class ProbeSample:
     latency_ms: float
     error: str = ""
     body_snippet: str = ""
+    body_text: str = ""
 
 
 @dataclass
@@ -141,8 +142,9 @@ async def send_single_http(
             timeout=timeout,
         )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        snippet = resp_body[:256].decode("utf-8", errors="replace")
-        return ProbeSample(status=status, latency_ms=elapsed_ms, body_snippet=snippet)
+        full_text = resp_body[:65536].decode("utf-8", errors="replace")
+        snippet = full_text[:256]
+        return ProbeSample(status=status, latency_ms=elapsed_ms, body_snippet=snippet, body_text=full_text)
     except Exception as exc:  # noqa: BLE001
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return ProbeSample(status=0, latency_ms=elapsed_ms, error=f"{type(exc).__name__}: {exc}")
@@ -234,7 +236,7 @@ async def probe_idempotency(
     ids: list[str] = []
     for s in samples:
         try:
-            parsed = json.loads(s.body_snippet)
+            parsed = json.loads(s.body_text or s.body_snippet)
             if isinstance(parsed, dict):
                 for k in ("id", "order_id", "payment_id", "transaction_id", "booking_id"):
                     if k in parsed and parsed[k] is not None:

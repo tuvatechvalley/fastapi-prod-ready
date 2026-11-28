@@ -1,0 +1,94 @@
+{
+  "verdict": "NOT READY",
+  "must": [
+    {
+      "title": "Blocking synchronous call inside async def",
+      "level": "blocking",
+      "detail_contains": "verify_password -> bcrypt.checkpw",
+      "detail_not_contains": "login_safe"
+    },
+    {
+      "title": "Blocking synchronous call inside async def",
+      "level": "blocking",
+      "detail_contains": "Path.rglob",
+      "detail_not_contains": "load_data.py"
+    },
+    {
+      "title": "Unsafe CORS: allow_origins=['*'] with allow_credentials=True",
+      "level": "blocking",
+      "detail_contains": "app/main.py"
+    },
+    {
+      "title": "External HTTP call inside open DB transaction",
+      "level": "warning",
+      "detail_contains": "fcm.send_to_tokens during autobegin tx",
+      "detail_not_contains": "notify_safe"
+    },
+    {
+      "title": "Module-level mutable global state (multi-worker unsafe)",
+      "level": "warning",
+      "detail_contains": "Limiter in-memory storage"
+    },
+    {
+      "title": "Configured rate limiter is not active",
+      "level": "warning",
+      "detail_contains": "app/main.py"
+    },
+    {
+      "title": "Potential check-then-insert race condition",
+      "level": "warning",
+      "detail_contains": "ensure_profile"
+    },
+    {
+      "title": "Unbounded UploadFile.read() loads entire upload into memory",
+      "level": "warning",
+      "detail_contains": "upload_bad",
+      "detail_not_contains": "upload_safe"
+    },
+    {
+      "title": "Critical POST endpoint without idempotency protection",
+      "level": "warning",
+      "detail_contains": "/api/wallet/withdraw"
+    },
+    {
+      "title": "/readyz endpoint does not return 503 on database failure",
+      "level": "warning",
+      "detail_contains": "/readyz"
+    },
+    {
+      "title": "FastAPI app missing lifespan engine.dispose() shutdown hook",
+      "level": "warning"
+    },
+    {
+      "title": "Alembic op.drop_constraint(None, ...) fails on PostgreSQL",
+      "level": "blocking",
+      "detail_contains": "0002_real_world.py"
+    },
+    {
+      "title": "op.create_foreign_key() locks both tables on PostgreSQL",
+      "level": "warning",
+      "detail_contains": "0002_real_world.py"
+    }
+  ],
+  "must_not": [
+    {
+      "title": "/{id} endpoint missing ownership filter (IDOR check)"
+    },
+    {
+      "title": "create_async_engine missing pool_pre_ping or statement_timeout"
+    },
+    {
+      "title": "create_async_engine missing explicit pool_size / max_overflow"
+    },
+    {
+      "title": "Raw print() calls in application code"
+    },
+    {
+      "title": "Empty or non-reversible downgrade()"
+    }
+  ],
+  "forbidden": {
+    "blocking": 0,
+    "warnings": 0
+  }
+}
