@@ -82,7 +82,7 @@ async def get_invoice_no_owner_filter(
     password = "secret"
     logger.info("Reading invoice with password=%s", password)
     try:
-        async with httpx.AsyncClient(verify=False) as client:
+        async with httpx.AsyncClient(verify=False, timeout=None) as client:
             await client.get("https://billing.internal/ping")
     except Exception:
         pass

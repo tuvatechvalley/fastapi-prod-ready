@@ -1,0 +1,103 @@
+{
+  "must": [
+    {
+      "title": "Unauthenticated /{id} endpoint (IDOR risk)",
+      "level": "blocking",
+      "detail_contains": "/public/{doc_id}",
+      "detail_not_contains": "/notes/"
+    },
+    {
+      "title": "Unauthenticated /{id} endpoint (IDOR risk)",
+      "level": "blocking",
+      "detail_contains": "/public/{doc_id}",
+      "detail_not_contains": "/kayitlar/"
+    },
+    {
+      "title": "Raw exception or traceback returned to client",
+      "level": "blocking",
+      "detail_contains": "import_rows",
+      "detail_not_contains": "tutar_guncelle"
+    },
+    {
+      "title": "Raw exception or traceback returned to client",
+      "level": "blocking",
+      "detail_contains": "import_rows",
+      "detail_not_contains": "app_error_handler"
+    },
+    {
+      "title": "Raw exception or traceback returned to client",
+      "level": "blocking",
+      "detail_contains": "import_rows",
+      "detail_not_contains": "http_error_handler"
+    },
+    {
+      "title": "Raw exception or traceback returned to client",
+      "level": "blocking",
+      "detail_contains": "import_rows",
+      "detail_not_contains": "rate_limited_handler"
+    },
+    {
+      "title": "Module-level mutable global state (multi-worker unsafe)",
+      "level": "warning",
+      "detail_contains": "rate_limit_hits",
+      "detail_not_contains": "_key_cache"
+    },
+    {
+      "title": "Module-level mutable global state (multi-worker unsafe)",
+      "level": "warning",
+      "detail_contains": "rate_limit_hits",
+      "detail_not_contains": "_access_token"
+    },
+    {
+      "title": "Module-level mutable global state (multi-worker unsafe)",
+      "level": "warning",
+      "detail_contains": "rate_limit_hits",
+      "detail_not_contains": "_tasks"
+    },
+    {
+      "title": "Outbound HTTP call missing explicit timeout",
+      "level": "blocking",
+      "detail_contains": "requests.get",
+      "detail_not_contains": "httpx"
+    },
+    {
+      "title": "NOT NULL column change without safe server_default / expand-contract",
+      "level": "blocking",
+      "detail_contains": "orders.region",
+      "detail_not_contains": "first_name"
+    },
+    {
+      "title": "SET NOT NULL scans the table under an exclusive lock",
+      "level": "warning",
+      "detail_contains": "{table}.first_name",
+      "detail_not_contains": "orders.region"
+    },
+    {
+      "title": "Column type change rewrites the table",
+      "level": "warning",
+      "detail_contains": "events.counter",
+      "detail_not_contains": "sessions.kind"
+    },
+    {
+      "title": "Destructive or table-rewriting migration operation",
+      "level": "blocking",
+      "detail_contains": "legacy_consent_at",
+      "detail_not_contains": "DROP CONSTRAINT"
+    },
+    {
+      "title": "Destructive or table-rewriting migration operation",
+      "level": "blocking",
+      "detail_contains": "legacy_consent_at",
+      "detail_not_contains": "events.counter"
+    }
+  ],
+  "must_not": [
+    {
+      "title": "Dynamic SQL string interpolation (SQL injection risk)"
+    }
+  ],
+  "forbidden": {
+    "blocking": 0,
+    "warnings": 0
+  }
+}

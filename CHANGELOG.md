@@ -2,6 +2,34 @@
 
 Versions follow [semantic versioning](https://semver.org). While the version is `0.x`, check titles and severities may evolve based on real-world backend feedback.
 
+## 0.1.1 — 2026-11-28
+
+Fixes from running 0.1.0 on five real FastAPI backends, where about half of the blocking findings were false alarms.
+
+### Severity rule
+- A finding blocks only when it would crash or corrupt the app, expose data or a secret, or hang a worker forever. Heuristics never block. Documented in `AUDIT-AND-REPORTING.md`.
+- Now warnings instead of blocking: Read-Modify-Write suspects, module-level global state, external HTTP inside a DB transaction, `lazy="raise"`, engine `pool_pre_ping` / `statement_timeout`, FK without index, root `Dockerfile`, missing health endpoints, index without `CONCURRENTLY`, missing `lock_timeout`, empty `downgrade()`.
+
+### False alarms fixed
+- `.env` / key files: decided by git itself (`git ls-files`, `git check-ignore`) from the audited folder, so a backend inside a larger repository whose root `.gitignore` covers `.env` is no longer reported as committed. Committed files stay blocking; files that are merely not ignored are a new warning (`unignored-env-or-key`).
+- Unauthenticated `/{id}`: auth carried by an `Annotated[..., Depends(...)]` alias (`user: CurrentUser`) and Turkish dependency names (`aktif_kullanici`, `oturum`, `yetki`, …) are recognised.
+- Raw exception leak: exception handlers for the project's own exception classes or `HTTPException`, `str(e)` of a project-defined domain error, and `exc.detail` / `exc.code` / `exc.status_code` are no longer leaks. `str(e)` of an arbitrary exception and driver attributes (`args`, `orig`, `pgerror`, …) still block.
+- Global state: per-process caches (`_key_cache`, a cached `_access_token`) and `set[asyncio.Task]` registries are skipped. Rate-limit counters, sessions, revoked tokens and OTP/nonce state are still reported.
+- Outbound HTTP timeout: `httpx` clients are only reported with an explicit `timeout=None` (httpx defaults to 5 s). `requests` / `urllib` without a timeout still block.
+- Test helpers (`tests/`, `migration_tests/`, `conftest.py`, `test_*.py`, `*_test.py`) are no longer audited as application code.
+- Migrations: `SET NOT NULL` after an `UPDATE` of the same table in the same migration (add nullable → backfill → set NOT NULL) is a new warning, "SET NOT NULL scans the table under an exclusive lock", instead of blocking. Column type changes are a new warning, "Column type change rewrites the table", and widening `varchar(n)` is not reported at all (PostgreSQL does it without a rewrite). `ALTER TABLE … DROP CONSTRAINT / DEFAULT / NOT NULL / INDEX` is not data loss. `drop_table` / `drop_column` stay blocking.
+
+### Safety
+- `concurrency_probe.py` refuses any host other than localhost / 127.0.0.1 / ::1 unless `--allow-remote` is passed, and refuses POST/PUT/PATCH/DELETE or `--idempotency-check` unless `--allow-writes` is passed. `verify.py --url` reports a refused probe as skipped and accepts `--allow-remote`.
+- README: how to install from a private repository without the installer reporting repository names.
+
+### Windows
+- All scripts and `tests/run.py` write UTF-8, so a Turkish (cp1254) or other legacy console no longer crashes on the report icons.
+
+### Tests
+- New `decoys` fixture: each false alarm above next to a real problem of the same kind, so the check is proven to still fire. Each fix was reverted once to confirm the suite fails without it.
+- New `git` group (committed / ignored / ignored by a parent repo / untracked `.env`) and probe-guard cases. 86 checks.
+
 ## 0.1.0 — 2026-11-28
 
 Initial open-source release by Tuva Tech Valley.

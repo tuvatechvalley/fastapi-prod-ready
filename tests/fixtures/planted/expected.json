@@ -1,6 +1,8 @@
 {
   "verdict": "NOT READY",
-  "args": ["--skip-migrations"],
+  "args": [
+    "--skip-migrations"
+  ],
   "must": [
     {
       "title": "async_sessionmaker missing expire_on_commit=False",
@@ -9,17 +11,17 @@
     },
     {
       "title": "create_async_engine missing pool_pre_ping or statement_timeout",
-      "level": "blocking",
+      "level": "warning",
       "detail_contains": "pool_pre_ping=True"
     },
     {
       "title": "SQLAlchemy relationship missing lazy=\"raise\" or eager strategy",
-      "level": "blocking",
+      "level": "warning",
       "detail_contains": "User.invoices"
     },
     {
       "title": "ForeignKey column without index=True",
-      "level": "blocking",
+      "level": "warning",
       "detail_contains": "Invoice.owner_id"
     },
     {
@@ -54,16 +56,16 @@
     },
     {
       "title": "Missing /healthz and /readyz health endpoints",
-      "level": "blocking"
+      "level": "warning"
     },
     {
       "title": "Dockerfile runs container as root",
-      "level": "blocking",
+      "level": "warning",
       "detail_contains": "Dockerfile"
     },
     {
-      "title": "Committed .env or private key file in repository",
-      "level": "blocking",
+      "title": ".env or private key file not ignored by git",
+      "level": "warning",
       "detail_contains": ".env"
     },
     {
@@ -98,7 +100,7 @@
     }
   ],
   "forbidden": {
-    "blocking": 5,
-    "warnings": 3
+    "blocking": 4,
+    "warnings": 4
   }
 }

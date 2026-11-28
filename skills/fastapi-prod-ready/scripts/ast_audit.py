@@ -116,6 +116,45 @@ GLOBAL_STATE_HINTS = (
     "items_db",
 )
 
+# Names whose per-process copy gives WRONG answers with several workers
+# (a limit that is 4x too loose, a session another worker cannot see, a
+# revoked token that still works). A plain cache only costs a re-fetch.
+GLOBAL_STATE_CRITICAL_HINTS = (
+    "rate_limit",
+    "ratelimit",
+    "limiter",
+    "session",
+    "bucket",
+    "counter",
+    "hits",
+    "request_count",
+    "requests_count",
+    "active_user",
+    "_db",
+    "revoked",
+    "blacklist",
+    "blocklist",
+    "otp",
+    "nonce",
+    "idempot",
+    "lock",
+)
+
+
+def _is_harmless_process_cache(name: str, annotation: str) -> bool:
+    """Per-process caches and task registries are fine with many workers."""
+    low = name.lower()
+    if any(h in low for h in GLOBAL_STATE_CRITICAL_HINTS):
+        return False
+    if "task" in annotation.lower() or low.strip("_") in {"tasks", "background_tasks"}:
+        return True  # strong references to asyncio tasks (documented asyncio pattern)
+    if "cache" in low or "memo" in low:
+        return True  # each worker re-fetches its own copy; correctness unchanged
+    if low.endswith("token") or low.endswith("access_token"):
+        return True  # one cached credential (e.g. an OAuth access token), not a token list
+    return False
+
+
 AUTH_DEPENDENCY_HINTS = (
     "user",
     "auth",
@@ -132,6 +171,13 @@ AUTH_DEPENDENCY_HINTS = (
     "api_key",
     "bearer",
     "security",
+    # Turkish names seen in real projects
+    "kullanici",
+    "oturum",
+    "yetki",
+    "kimlik",
+    "giris",
+    "yonetici",
 )
 
 OWNERSHIP_HINTS = (
@@ -211,7 +257,18 @@ def iter_python_files(root: Path, *, include_tests: bool = False, include_alembi
             continue
         if not include_tests:
             name = path.name
-            if "tests" in parts or "test" in parts or name.startswith("test_") or name.endswith("_test.py"):
+            # tests/, test/, migration_tests/, e2e_tests/, testing/ … and pytest
+            # helpers are not application code.
+            dir_parts = path.relative_to(root).parts[:-1]
+            if (
+                any(
+                    d in {"test", "tests", "testing"} or d.endswith(("_tests", "_test", "-tests")) or d.startswith("tests_")
+                    for d in dir_parts
+                )
+                or name.startswith("test_")
+                or name.endswith("_test.py")
+                or name == "conftest.py"
+            ):
                 continue
         result.append(path)
     return result
@@ -381,6 +438,33 @@ def _expr_has_auth_hint(node: ast.AST) -> bool:
     return False
 
 
+def collect_auth_aliases(py_files: list[Path]) -> set[str]:
+    """Names bound to `Annotated[..., Depends(...)]` (or Security) that carry an
+    auth hint anywhere in the project, e.g. `Editor = Annotated[User,
+    Depends(require_editor)]` used as `user: Editor` in another module."""
+    aliases: set[str] = set()
+    for path in py_files:
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+        except (SyntaxError, ValueError):
+            continue
+        for node in ast.walk(tree):
+            target: ast.AST | None = None
+            value: ast.AST | None = None
+            if isinstance(node, ast.Assign) and len(node.targets) == 1:
+                target, value = node.targets[0], node.value
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                target, value = node.target, node.value
+            elif hasattr(ast, "TypeAlias") and isinstance(node, ast.TypeAlias):  # Python 3.12+
+                target, value = node.name, node.value
+            if not isinstance(target, ast.Name) or value is None:
+                continue
+            if isinstance(value, ast.Subscript) and dotted_name(value.value).endswith("Annotated"):
+                if _has_depends_call(value) and _expr_has_auth_hint(value):
+                    aliases.add(target.id)
+    return aliases
+
+
 def _has_depends_call(node: ast.AST | None) -> bool:
     if node is None:
         return False
@@ -523,10 +607,61 @@ def _check_rmw_in_function(func: ast.FunctionDef | ast.AsyncFunctionDef) -> bool
     return has_select_read and has_state_if and has_mutation and has_commit_or_flush
 
 
-def _extract_exception_var_names(tree: ast.AST) -> set[str]:
+# Exceptions whose message is written for the client on purpose. Their
+# `detail` / str() is the response text the route chose, not an internal error.
+CLIENT_FACING_EXCEPTIONS = {"HTTPException", "StarletteHTTPException", "WebSocketException"}
+
+# Attributes of an exception that carry driver / internal state. `detail`,
+# `code`, `status_code` are deliberately absent: they are the public contract.
+LEAKY_EXCEPTION_ATTRS = {"args", "orig", "pgerror", "pgcode", "statement", "params", "__traceback__", "__cause__"}
+
+_EXCEPTION_BASE_SUFFIXES = ("Exception", "Error", "Hata", "Hatasi", "Hatası")
+
+
+def collect_project_exceptions(py_files: list[Path]) -> set[str]:
+    """Names of exception classes the project defines itself.
+
+    Their messages are written by the project (domain errors such as
+    "Tutar negatif olamaz"), so returning `str(e)` of one is not a leak.
+    """
+    classes: list[tuple[str, list[str]]] = []
+    for path in py_files:
+        try:
+            tree = ast.parse("\n".join(read_lines(path)))
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                bases = [dotted_name(b).split(".")[-1] for b in node.bases]
+                classes.append((node.name, [b for b in bases if b]))
+    found: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        for name, bases in classes:
+            if name in found:
+                continue
+            if any(b in found or b.endswith(_EXCEPTION_BASE_SUFFIXES) for b in bases):
+                found.add(name)
+                changed = True
+    return found
+
+
+def _handler_types(expr: ast.AST | None) -> list[str]:
+    if expr is None:
+        return []
+    items = expr.elts if isinstance(expr, ast.Tuple) else [expr]
+    return [dotted_name(e).split(".")[-1] for e in items]
+
+
+def _extract_exception_var_names(tree: ast.AST, safe_exceptions: set[str] | None = None) -> set[str]:
+    safe = safe_exceptions or set()
     names: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.ExceptHandler) and node.name:
+            types = _handler_types(node.type)
+            if types and all(t in safe for t in types):
+                continue
             names.add(node.name)
     return names
 
@@ -539,7 +674,12 @@ def _expr_leaks_exception(node: ast.AST, exc_vars: set[str]) -> bool:
                 arg0 = sub.args[0]
                 if isinstance(arg0, ast.Name) and arg0.id in exc_vars:
                     return True
-                if isinstance(arg0, ast.Attribute) and isinstance(arg0.value, ast.Name) and arg0.value.id in exc_vars:
+                if (
+                    isinstance(arg0, ast.Attribute)
+                    and isinstance(arg0.value, ast.Name)
+                    and arg0.value.id in exc_vars
+                    and arg0.attr in LEAKY_EXCEPTION_ATTRS
+                ):
                     return True
             if fname.endswith(("format_exc", "format_exception", "print_exc")):
                 return True
@@ -547,10 +687,15 @@ def _expr_leaks_exception(node: ast.AST, exc_vars: set[str]) -> bool:
             val = sub.value
             if isinstance(val, ast.Name) and val.id in exc_vars:
                 return True
-            if isinstance(val, ast.Attribute) and isinstance(val.value, ast.Name) and val.value.id in exc_vars:
+            if (
+                isinstance(val, ast.Attribute)
+                and isinstance(val.value, ast.Name)
+                and val.value.id in exc_vars
+                and val.attr in LEAKY_EXCEPTION_ATTRS
+            ):
                 return True
         elif isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name) and sub.value.id in exc_vars:
-            if sub.attr in {"args", "orig", "detail", "pgerror"}:
+            if sub.attr in LEAKY_EXCEPTION_ATTRS:
                 return True
     return False
 
@@ -609,7 +754,7 @@ def _check_dockerfile(root: Path) -> list[Finding]:
             Finding(
                 id="docker-root-user",
                 section="API Security & Ops",
-                level="blocking",
+                level="warning",
                 title="Dockerfile runs container as root",
                 detail=f"Final build stage has no non-root USER directive: {', '.join(root_locations)}.",
                 fix="Create a dedicated system user (e.g. `adduser --disabled-password appuser`) and switch with `USER appuser` before CMD/ENTRYPOINT.",
@@ -633,6 +778,8 @@ def _check_dockerfile(root: Path) -> list[Finding]:
 def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding]:
     root = root.resolve()
     py_files = iter_python_files(root)
+    auth_aliases = collect_auth_aliases(py_files)
+    safe_exceptions = collect_project_exceptions(py_files) | CLIENT_FACING_EXCEPTIONS
 
     blocking_calls: list[str] = []
     rmw_suspects: list[str] = []
@@ -679,6 +826,7 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
         router_auth_vars = collect_router_auth_vars(tree)
 
         module_mutables: dict[str, int] = {}
+        mutable_annotations: dict[str, str] = {}
         for stmt in tree.body:
             target_name: str | None = None
             val: ast.AST | None = None
@@ -699,6 +847,8 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
                     is_mutable_ctor = True
             if is_mutable_ctor:
                 module_mutables[target_name] = stmt.lineno
+                if isinstance(stmt, ast.AnnAssign):
+                    mutable_annotations[target_name] = ast.unparse(stmt.annotation) if hasattr(ast, "unparse") else ""
 
         mutated_globals: set[str] = set()
         for node in ast.walk(tree):
@@ -720,6 +870,8 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
         for var_name, lineno in module_mutables.items():
             low = var_name.lower()
             is_hinted = any(h in low for h in GLOBAL_STATE_HINTS)
+            if _is_harmless_process_cache(var_name, mutable_annotations.get(var_name, "")):
+                continue
             if var_name in mutated_globals or is_hinted:
                 if var_name.isupper() and var_name not in mutated_globals and not any(
                     k in low for k in ("cache", "rate_limit", "limiter", "session", "store", "in_memory")
@@ -788,7 +940,11 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
                     if is_standalone_http:
                         t_kw = get_kwarg(node, "timeout")
                         has_pos_timeout = (mod == "urllib.request" and len(node.args) >= 3)
-                        if not has_pos_timeout and (t_kw is None or (isinstance(t_kw, ast.Constant) and t_kw.value is None)):
+                        explicit_none = isinstance(t_kw, ast.Constant) and t_kw.value is None
+                        # httpx already defaults to a 5 s timeout; only `timeout=None` disables it.
+                        # requests / urllib wait forever when no timeout is given.
+                        missing = explicit_none if mod == "httpx" else t_kw is None or explicit_none
+                        if not has_pos_timeout and missing:
                             missing_http_timeout.append(f"{rel}:{node.lineno} ({mod}.{attr})")
 
             if isinstance(node, ast.ClassDef) and _is_orm_model_class(node):
@@ -863,13 +1019,18 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
                 if not is_line_allowed(lines, node.lineno) and _check_rmw_in_function(node):
                     rmw_suspects.append(f"{rel}:{node.lineno} ({node.name})")
 
-                is_exc_handler = any(
-                    isinstance(d, ast.Call) and dotted_name(d.func).endswith("exception_handler")
-                    for d in node.decorator_list
-                )
-                exc_vars = _extract_exception_var_names(node)
+                handler_decs = [
+                    d for d in node.decorator_list
+                    if isinstance(d, ast.Call) and dotted_name(d.func).endswith("exception_handler")
+                ]
+                is_exc_handler = bool(handler_decs)
+                exc_vars = _extract_exception_var_names(node, safe_exceptions)
                 if is_exc_handler and len(node.args.args) >= 2:
-                    exc_vars.add(node.args.args[1].arg)
+                    handled = [t for d in handler_decs for t in _handler_types(d.args[0] if d.args else None)]
+                    # A handler for the project's own exception (or HTTPException)
+                    # returns the message the project wrote; anything else is raw.
+                    if not handled or not all(t in safe_exceptions for t in handled):
+                        exc_vars.add(node.args.args[1].arg)
                 if exc_vars:
                     for sub in ast.walk(node):
                         if isinstance(sub, ast.Call) and not is_line_allowed(lines, sub.lineno):
@@ -921,6 +1082,8 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
                         if (_has_depends_call(default) or _has_depends_call(arg.annotation)) and (
                             _expr_has_auth_hint(default or arg.annotation) or any(h in arg.arg.lower() for h in AUTH_DEPENDENCY_HINTS)
                         ):
+                            has_auth_dep = True
+                        if dotted_name(arg.annotation).split(".")[-1] in auth_aliases:
                             has_auth_dep = True
 
                     if bg_params and db_params:
@@ -1002,7 +1165,7 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
             Finding(
                 id="rmw-race-condition",
                 section="Concurrency & Event Loop",
-                level="blocking",
+                level="warning",
                 title="Potential Read-Modify-Write race condition",
                 detail=f"SELECT -> Python if-check -> UPDATE/commit without `with_for_update()`, atomic conditional `UPDATE ... WHERE`, or `IntegrityError` handling: {', '.join(rmw_suspects)}.",
                 fix="Lock the row with `.with_for_update()` inside a transaction, use an atomic `UPDATE ... WHERE balance >= :amount`, or enforce a PostgreSQL `CHECK`/`UNIQUE` constraint and handle `IntegrityError`.",
@@ -1028,7 +1191,7 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
             Finding(
                 id="global-mutable-state",
                 section="Concurrency & Event Loop",
-                level="blocking",
+                level="warning",
                 title="Module-level mutable global state (multi-worker unsafe)",
                 detail=f"In-memory module globals diverge across `--workers > 1` processes and leak memory: {', '.join(global_state_locs)}.",
                 fix="Move shared caches, rate limiters, and session state to Redis or PostgreSQL.",
@@ -1054,7 +1217,7 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
             Finding(
                 id="http-inside-db-tx",
                 section="PostgreSQL & SQLAlchemy 2.0",
-                level="blocking",
+                level="warning",
                 title="External HTTP call inside open DB transaction",
                 detail=f"Holding a PostgreSQL transaction open across network calls exhausts the connection pool and holds row locks: {', '.join(tx_http_locs)}.",
                 fix="Complete external HTTP calls before starting `async with db.begin():`, or use the transactional outbox pattern.",
@@ -1083,7 +1246,7 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
             Finding(
                 id="relationship-missing-lazy-raise",
                 section="PostgreSQL & SQLAlchemy 2.0",
-                level="blocking" if has_async_sqlalchemy else "warning",
+                level="warning",
                 title="SQLAlchemy relationship missing lazy=\"raise\" or eager strategy",
                 detail=f"Default lazy loading causes hidden N+1 queries and `MissingGreenlet` crashes in async SQLAlchemy: {', '.join(missing_lazy_raise)}.",
                 fix="Set `lazy=\"raise\"` on relationships and load explicitly per query with `selectinload(...)` or `joinedload(...)`.",
@@ -1096,7 +1259,7 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
             Finding(
                 id="async-engine-pool-config",
                 section="PostgreSQL & SQLAlchemy 2.0",
-                level="blocking",
+                level="warning",
                 title="create_async_engine missing pool_pre_ping or statement_timeout",
                 detail=f"Async engine lacks production resilience settings: {', '.join(engine_missing_critical)}.",
                 fix="Set `pool_pre_ping=True`, explicit `pool_size` / `max_overflow`, and `connect_args={\"server_settings\": {\"statement_timeout\": \"30000\"}}` (or `command_timeout`).",
@@ -1121,7 +1284,7 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
             Finding(
                 id="unindexed-foreign-key",
                 section="PostgreSQL & SQLAlchemy 2.0",
-                level="blocking",
+                level="warning",
                 title="ForeignKey column without index=True",
                 detail=f"PostgreSQL does not auto-index Foreign Keys, causing sequential scans and lock contention on parent DELETE/UPDATE: {', '.join(unindexed_fk_locs)}.",
                 fix="Add `index=True` on the ForeignKey column or include it as the leading column of a composite `Index(...)` in `__table_args__`.",
@@ -1224,7 +1387,7 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
                 Finding(
                     id="missing-health-endpoints",
                     section="API Security & Ops",
-                    level="blocking",
+                    level="warning",
                     title="Missing /healthz and /readyz health endpoints",
                     detail="No liveness (`/healthz`) or DB readiness (`/readyz`) endpoint was found for orchestrator probes.",
                     fix="Add lightweight `/healthz` (process alive, no DB call) and `/readyz` (executes `SELECT 1` against PostgreSQL and returns 503 on failure).",
@@ -1278,4 +1441,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # Windows consoles default to a legacy code page (cp1252 / cp1254) that
+    # cannot print the report icons; write UTF-8 instead of crashing.
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(encoding="utf-8", errors="replace")
     raise SystemExit(main())

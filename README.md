@@ -28,6 +28,13 @@ Four task-focused skills in one repository. Each can be invoked by name (e.g., `
 npx skills add https://github.com/tuvatechvalley/fastapi-prod-ready
 ```
 
+> **Private repository or private skill names?** `npx skills add <GitHub URL>` is a third-party installer that reports the repository and skill names it installs to its own server (`add-skill.vercel.sh`), and the GitHub-URL path does this even when its telemetry is turned off. While this repository is private, clone it and install from the local folder with telemetry disabled, or use the manual install below:
+>
+> ```sh
+> git clone https://github.com/tuvatechvalley/fastapi-prod-ready
+> DISABLE_TELEMETRY=1 npx skills add ./fastapi-prod-ready
+> ```
+
 Keep all four skills installed together — `backend-review`, `concurrency-check`, and `migration-review` share the zero-dependency scripts and guides in `skills/fastapi-prod-ready/`.
 
 **Manual install (Antigravity / `.agents` standard / Claude Code / Cursor / Codex / Gemini CLI):**

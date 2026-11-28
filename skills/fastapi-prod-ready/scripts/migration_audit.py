@@ -79,6 +79,55 @@ def _is_empty_body(stmts: list[ast.stmt]) -> bool:
     return len(meaningful) == 0
 
 
+def _updated_tables(node: ast.AST) -> set[str]:
+    """Tables an UPDATE statement writes to, lower-cased.
+
+    Handles plain strings, `sa.text("...")`, and f-strings whose table is a
+    variable (`f"UPDATE {table} SET ..."` -> "{table}").
+    """
+    found: set[str] = set()
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.JoinedStr):
+            parts = sub.values
+            for i, part in enumerate(parts[:-1]):
+                nxt = parts[i + 1]
+                if (
+                    isinstance(part, ast.Constant)
+                    and isinstance(part.value, str)
+                    and re.search(r"\bUPDATE\s+(?:ONLY\s+)?$", part.value, re.IGNORECASE)
+                    and isinstance(nxt, ast.FormattedValue)
+                    and isinstance(nxt.value, ast.Name)
+                ):
+                    found.add("{" + nxt.value.id.lower() + "}")
+        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+            for m in re.finditer(r'\bUPDATE\s+(?:ONLY\s+)?"?([A-Za-z_][\w.]*)', sub.value, re.IGNORECASE):
+                found.add(m.group(1).split(".")[-1].lower())
+    return found
+
+
+def _string_length(type_node: ast.AST | None) -> int | None:
+    """N for `sa.String(N)` / `String(length=N)`; 0 for unbounded `Text` / `String()`."""
+    if not isinstance(type_node, ast.Call):
+        return None
+    name = dotted_name(type_node.func).split(".")[-1]
+    if name == "Text":
+        return 0
+    if name not in {"String", "VARCHAR", "Unicode"}:
+        return None
+    arg = type_node.args[0] if type_node.args else get_kwarg(type_node, "length")
+    if arg is None:
+        return 0
+    return arg.value if isinstance(arg, ast.Constant) and isinstance(arg.value, int) else None
+
+
+def _is_varchar_widening(type_kw: ast.AST | None, existing: ast.AST | None) -> bool:
+    """PostgreSQL widens varchar(n) -> varchar(m > n) / text without rewriting the table."""
+    new_len, old_len = _string_length(type_kw), _string_length(existing)
+    if new_len is None or old_len is None or old_len == 0:
+        return False
+    return new_len == 0 or new_len >= old_len
+
+
 def audit_migrations(root: Path) -> list[Finding]:
     root = root.resolve()
     mig_files, env_py = _find_migration_py_files(root)
@@ -90,6 +139,8 @@ def audit_migrations(root: Path) -> list[Finding]:
     concurrent_missing_autocommit: list[str] = []
     unsafe_add_not_null: list[str] = []
     destructive_ops: list[str] = []
+    table_rewrites: list[str] = []
+    backfilled_not_null: list[str] = []
     missing_timeouts: list[str] = []
     empty_downgrades: list[str] = []
 
@@ -136,10 +187,17 @@ def audit_migrations(root: Path) -> list[Finding]:
                 if fname.endswith("autocommit_block"):
                     uses_autocommit_block = True
 
+        # (line, tables) of UPDATE statements; a table given by a variable
+        # (`f"UPDATE {table} ..."` in a loop) is recorded as "{table}".
+        backfills: list[tuple[int, set[str]]] = []
         for node in ast.walk(upgrade_fn):
             if not isinstance(node, ast.Call):
                 continue
             fname = dotted_name(node.func)
+            if fname.endswith("execute") and node.args:
+                tables = _updated_tables(node.args[0])
+                if tables:
+                    backfills.append((node.lineno, tables))
             if fname == "op.create_table" and node.args:
                 tname = const_str(node.args[0])
                 if tname:
@@ -183,14 +241,21 @@ def audit_migrations(root: Path) -> list[Finding]:
                 has_ddl_requiring_lock = True
                 type_kw = get_kwarg(node, "type_")
                 nullable_kw = const_bool(get_kwarg(node, "nullable"))
+                table_node = node.args[0] if node.args else get_kwarg(node, "table_name")
+                target = const_str(table_node) if table_node is not None else ""
+                if not target and isinstance(table_node, ast.Name):
+                    target = "{" + table_node.id + "}"
+                col = const_str(node.args[1]) if len(node.args) >= 2 else ""
                 if type_kw is not None:
-                    target = const_str(node.args[0]) if node.args else ""
-                    col = const_str(node.args[1]) if len(node.args) >= 2 else ""
-                    destructive_ops.append(f"{rel}:{node.lineno} (op.alter_column type_ change on {target}.{col})")
+                    if not _is_varchar_widening(type_kw, get_kwarg(node, "existing_type")):
+                        table_rewrites.append(f"{rel}:{node.lineno} (op.alter_column type_ change on {target}.{col})")
                 elif nullable_kw is False:
-                    target = const_str(node.args[0]) if node.args else ""
-                    col = const_str(node.args[1]) if len(node.args) >= 2 else ""
-                    unsafe_add_not_null.append(f"{rel}:{node.lineno} (alter_column nullable=False on {target}.{col})")
+                    if target and any(line < node.lineno and target.lower() in tables for line, tables in backfills):
+                        # Backfilled earlier in the same migration: it will not fail,
+                        # it only scans the table under an ACCESS EXCLUSIVE lock.
+                        backfilled_not_null.append(f"{rel}:{node.lineno} (alter_column nullable=False on {target}.{col})")
+                    else:
+                        unsafe_add_not_null.append(f"{rel}:{node.lineno} (alter_column nullable=False on {target}.{col})")
 
             elif fname == "op.execute" and node.args:
                 raw_sql = const_str(node.args[0])
@@ -204,6 +269,7 @@ def audit_migrations(root: Path) -> list[Finding]:
                         non_concurrent_index,
                         unsafe_add_not_null,
                         destructive_ops,
+                        table_rewrites,
                     )
 
         if has_ddl_requiring_lock and not (has_lock_timeout and has_stmt_timeout) and not is_line_allowed(lines, upgrade_fn.lineno):
@@ -220,7 +286,7 @@ def audit_migrations(root: Path) -> list[Finding]:
         rel = rel_posix(sf, root)
         cleaned = _strip_sql_comments(raw)
         has_ddl = bool(re.search(r"\b(ALTER\s+TABLE|CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+TABLE|DROP\s+INDEX)\b", cleaned, re.IGNORECASE))
-        _scan_sql_text(cleaned, rel, 1, non_concurrent_index, unsafe_add_not_null, destructive_ops, per_line=True)
+        _scan_sql_text(cleaned, rel, 1, non_concurrent_index, unsafe_add_not_null, destructive_ops, table_rewrites, per_line=True)
         if has_ddl:
             low = cleaned.lower()
             missing = []
@@ -250,7 +316,7 @@ def audit_migrations(root: Path) -> list[Finding]:
                 Finding(
                     id="migration-non-concurrent-index",
                     section="Migrations & Zero-Downtime",
-                    level="blocking",
+                    level="warning",
                     title="Index creation/drop without CONCURRENTLY",
                     detail=f"Standard PostgreSQL index creation acquires a SHARE lock blocking all writes on the table: {', '.join(non_concurrent_index)}.",
                     fix="Use `postgresql_concurrently=True` inside `with op.get_context().autocommit_block():` (or `CREATE INDEX CONCURRENTLY` in SQL).",
@@ -302,9 +368,35 @@ def audit_migrations(root: Path) -> list[Finding]:
                     section="Migrations & Zero-Downtime",
                     level="blocking",
                     title="Destructive or table-rewriting migration operation",
-                    detail=f"`drop_column`, `drop_table`, or `alter_column(type_=...)` can cause data loss, break running old app pods during rolling deploy, or lock the table during rewrite: {', '.join(destructive_ops)}.",
-                    fix="Use expand-and-contract across two deploys: stop reading/writing the old column first, then drop in a follow-up release; for type changes, add a new column, dual-write, backfill, and swap.",
+                    detail=f"`drop_column` / `drop_table` delete data and crash old app instances that still read the column during a rolling deploy. Only matters for migrations not yet applied in production: {', '.join(destructive_ops)}.",
+                    fix="Use expand-and-contract across two deploys: stop reading/writing the old column first, then drop in a follow-up release, after a backup.",
                     locations=destructive_ops,
+                )
+            )
+
+        if table_rewrites:
+            findings.append(
+                Finding(
+                    id="migration-table-rewrite",
+                    section="Migrations & Zero-Downtime",
+                    level="warning",
+                    title="Column type change rewrites the table",
+                    detail=f"Changing a column type rewrites the table under an `ACCESS EXCLUSIVE` lock; fine for small tables, an outage for large ones. Widening `varchar(n)` is not reported (no rewrite): {', '.join(table_rewrites)}.",
+                    fix="For large tables add a new column, dual-write, backfill in batches, and swap; otherwise run it in a low-traffic window with `lock_timeout` set.",
+                    locations=table_rewrites,
+                )
+            )
+
+        if backfilled_not_null:
+            findings.append(
+                Finding(
+                    id="migration-not-null-scan",
+                    section="Migrations & Zero-Downtime",
+                    level="warning",
+                    title="SET NOT NULL scans the table under an exclusive lock",
+                    detail=f"The column is backfilled earlier in the same migration, so this will not fail, but `SET NOT NULL` scans every row while holding `ACCESS EXCLUSIVE`: {', '.join(backfilled_not_null)}.",
+                    fix="On large tables add `CHECK (col IS NOT NULL) NOT VALID`, `VALIDATE CONSTRAINT`, then `SET NOT NULL` (PostgreSQL 12+ skips the scan).",
+                    locations=backfilled_not_null,
                 )
             )
 
@@ -313,7 +405,7 @@ def audit_migrations(root: Path) -> list[Finding]:
                 Finding(
                     id="migration-missing-timeouts",
                     section="Migrations & Zero-Downtime",
-                    level="blocking",
+                    level="warning",
                     title="Migration missing lock_timeout / statement_timeout",
                     detail=f"Without `lock_timeout`, a DDL statement waiting for a lock queues behind long queries and blocks all subsequent traffic (lock queue amplification): {', '.join(missing_timeouts)}.",
                     fix="Set `op.execute(\"SET lock_timeout = '5s'\")` and `op.execute(\"SET statement_timeout = '30s'\")` (in each migration or `alembic/env.py`).",
@@ -326,7 +418,7 @@ def audit_migrations(root: Path) -> list[Finding]:
                 Finding(
                     id="migration-empty-downgrade",
                     section="Migrations & Zero-Downtime",
-                    level="blocking",
+                    level="warning",
                     title="Empty or non-reversible downgrade()",
                     detail=f"Migration cannot be rolled back cleanly during a failed release: {', '.join(empty_downgrades)}.",
                     fix="Implement the inverse DDL operations in `downgrade()` and test `alembic upgrade head && alembic downgrade -1` in CI.",
@@ -348,6 +440,7 @@ def _scan_sql_text(
     non_concurrent_index: list[str],
     unsafe_add_not_null: list[str],
     destructive_ops: list[str],
+    table_rewrites: list[str],
     *,
     per_line: bool = False,
 ) -> None:
@@ -358,8 +451,13 @@ def _scan_sql_text(
         non_concurrent_index.append(f"{rel}:{line_of(m.start())} (SQL CREATE INDEX)")
     for m in re.finditer(r"\bALTER\s+TABLE\s+\S+\s+ADD\s+(?:COLUMN\s+)?\S+[^;]*\bNOT\s+NULL\b(?![^;]*\bDEFAULT\b)", sql, re.IGNORECASE):
         unsafe_add_not_null.append(f"{rel}:{line_of(m.start())} (SQL ADD COLUMN NOT NULL)")
-    for m in re.finditer(r"\b(?:DROP\s+TABLE|ALTER\s+TABLE\s+\S+\s+DROP\s+(?:COLUMN\s+)?\S+|ALTER\s+TABLE\s+\S+\s+ALTER\s+(?:COLUMN\s+)?\S+\s+(?:SET\s+DATA\s+)?TYPE)\b", sql, re.IGNORECASE):
+    # DROP DEFAULT / DROP NOT NULL / DROP CONSTRAINT / DROP INDEX are not data loss.
+    drop_re = r"\b(?:DROP\s+TABLE|ALTER\s+TABLE\s+\S+\s+DROP\s+(?!DEFAULT\b|NOT\s+NULL\b|CONSTRAINT\b|INDEX\b)(?:COLUMN\s+)?\S+)"
+    for m in re.finditer(drop_re, sql, re.IGNORECASE):
         destructive_ops.append(f"{rel}:{line_of(m.start())} (SQL {m.group(0).strip()[:40]})")
+    rewrite_re = r"\bALTER\s+TABLE\s+\S+\s+ALTER\s+(?:COLUMN\s+)?\S+\s+(?:SET\s+DATA\s+)?TYPE\b"
+    for m in re.finditer(rewrite_re, sql, re.IGNORECASE):
+        table_rewrites.append(f"{rel}:{line_of(m.start())} (SQL {m.group(0).strip()[:40]})")
 
 
 def render_markdown(project: Path, findings: list[Finding]) -> str:
@@ -447,4 +545,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # Windows consoles default to a legacy code page (cp1252 / cp1254) that
+    # cannot print the report icons; write UTF-8 instead of crashing.
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(encoding="utf-8", errors="replace")
     raise SystemExit(main())

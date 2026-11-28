@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -34,7 +35,12 @@ def run_fixture(fixture_dir: Path) -> tuple[int, list[str]]:
     checks = 0
 
     with tempfile.TemporaryDirectory(prefix=f"fpr_{fixture_dir.name}_") as tmp:
-        out_dir = Path(tmp)
+        out_dir = Path(tmp) / "out"
+        # Audit a copy outside any git repository, so results do not depend on
+        # whether this checkout tracks or ignores the fixture's .env files.
+        project = Path(tmp) / "project"
+        shutil.copytree(fixture_dir, project, ignore=shutil.ignore_patterns("expected.json"))
+        fixture_dir = project
         extra_args = [str(a) for a in expected.get("args", [])]
         proc = subprocess.run(
             [
@@ -48,6 +54,8 @@ def run_fixture(fixture_dir: Path) -> tuple[int, list[str]]:
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         findings_file = out_dir / "findings.json"
@@ -113,6 +121,8 @@ def run_fixture(fixture_dir: Path) -> tuple[int, list[str]]:
                 [sys.executable, str(SCRIPTS / "check_forbidden.py"), str(fixture_dir)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             m = re.search(r"(\d+) blocking, (\d+) warning", fproc.stdout)
@@ -124,6 +134,62 @@ def run_fixture(fixture_dir: Path) -> tuple[int, list[str]]:
                 problems.append(f"check_forbidden: got {got}, expected {want_forb}\n{fproc.stdout.strip()}")
 
     return checks, problems
+
+
+def check_git_secret_states() -> list[str]:
+    """`.env` handling in real repositories: committed = blocking, ignored =
+    fine (also when the backend is a sub-folder of the repository),
+    untracked but not ignored = warning."""
+    if shutil.which("git") is None:
+        return []  # nothing to check without git
+    problems: list[str] = []
+
+    def git(cwd: Path, *args: str) -> None:
+        subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, check=True)
+
+    def findings(project: Path) -> dict[str, str]:
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPTS / "check_forbidden.py"), str(project)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        out = proc.stdout
+        return {
+            "committed": "Committed .env or private key file" in out,
+            "unignored": ".env or private key file not ignored by git" in out,
+        }
+
+    cases = [
+        # (name, backend sub-folder, ignore .env?, commit .env?, expected)
+        ("committed", "", False, True, {"committed": True, "unignored": False}),
+        ("ignored", "", True, False, {"committed": False, "unignored": False}),
+        ("ignored in a sub-folder backend", "backend", True, False, {"committed": False, "unignored": False}),
+        ("untracked, not ignored", "", False, False, {"committed": False, "unignored": True}),
+    ]
+    for name, sub, ignore, commit, expected in cases:
+        with tempfile.TemporaryDirectory(prefix="fpr_git_") as tmp:
+            repo = Path(tmp)
+            backend = repo / sub if sub else repo
+            (backend / "app").mkdir(parents=True)
+            (backend / "app" / "main.py").write_text("from fastapi import FastAPI\napp = FastAPI()\n", encoding="utf-8")
+            (backend / ".env").write_text("DATABASE_URL=postgresql://fixture\n", encoding="utf-8")
+            git(repo, "init", "-q")
+            git(repo, "config", "user.email", "fixture@example.invalid")
+            git(repo, "config", "user.name", "fixture")
+            if ignore:
+                (repo / ".gitignore").write_text((f"{sub}/" if sub else "") + ".env\n", encoding="utf-8")
+                git(repo, "add", ".gitignore")
+            if commit:
+                git(repo, "add", "-f", (f"{sub}/" if sub else "") + ".env")
+            git(repo, "add", "app" if not sub else f"{sub}/app")
+            git(repo, "commit", "-q", "-m", "fixture")
+            got = findings(backend)
+            if got != expected:
+                problems.append(f"git case '{name}': got {got}, expected {expected}")
+    return problems
 
 
 def check_skills() -> list[str]:
@@ -199,6 +265,8 @@ def check_install_and_starter() -> list[str]:
             [sys.executable, str(SCRIPTS / "install.py"), str(project), "--starter"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         if proc.returncode != 0:
@@ -228,6 +296,8 @@ def check_install_and_starter() -> list[str]:
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         findings_path = out_dir / "findings.json"
@@ -325,6 +395,47 @@ async def _run_live_probe_self_test() -> list[str]:
     return problems
 
 
+def check_probe_guard() -> list[str]:
+    """The live probe must refuse non-local hosts and write requests unless opted in."""
+    problems: list[str] = []
+    refuse = concurrency_probe.probe_safety_refusal
+    cases = [
+        # (url, method, idempotency_check, allow_remote, allow_writes, should_refuse)
+        ("http://127.0.0.1:8000/api/items", "GET", False, False, False, False),
+        ("http://localhost:8000/api/items", "GET", False, False, False, False),
+        ("http://[::1]:8000/api/items", "GET", False, False, False, False),
+        ("https://api.example.com/items", "GET", False, False, False, True),
+        ("https://staging.example.com/items", "GET", False, True, False, False),
+        ("http://127.0.0.1:8000/api/orders", "POST", False, False, False, True),
+        ("http://127.0.0.1:8000/api/orders", "DELETE", False, False, False, True),
+        ("http://127.0.0.1:8000/api/orders", "GET", True, False, False, True),
+        ("http://127.0.0.1:8000/api/orders", "POST", True, False, True, False),
+        ("https://api.example.com/orders", "POST", False, False, True, True),
+        ("ftp://127.0.0.1/x", "GET", False, False, False, True),
+    ]
+    for url, method, idem, remote, writes, should_refuse in cases:
+        got = refuse(url, method, idempotency_check=idem, allow_remote=remote, allow_writes=writes)
+        if bool(got) != should_refuse:
+            problems.append(
+                f"probe guard {'allowed' if should_refuse else 'refused'} {method} {url} "
+                f"(idempotency={idem}, allow_remote={remote}, allow_writes={writes}): {got}"
+            )
+
+    # The CLI must stop before sending a single request.
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPTS / "concurrency_probe.py"), "--url", "https://api.example.com/items"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    if proc.returncode != 2 or "Refused" not in proc.stderr:
+        problems.append(f"concurrency_probe.py did not refuse a remote URL (exit {proc.returncode}): {proc.stderr[-300:]}")
+    return problems
+
+
 def main(argv: list[str] | None = None) -> int:
     selected = set(argv or sys.argv[1:])
     failed = 0
@@ -342,6 +453,17 @@ def main(argv: list[str] | None = None) -> int:
             print(f"FAIL  {fdir.name}")
             for p in problems:
                 print("      - " + p.replace("\n", "\n        "))
+
+    if not selected or "git" in selected:
+        total_checks += 1
+        problems = check_git_secret_states()
+        if not problems:
+            print("PASS  git")
+        else:
+            failed += 1
+            print("FAIL  git")
+            for p in problems:
+                print(f"      - {p}")
 
     if not selected or "skills" in selected:
         total_checks += 1
@@ -367,7 +489,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if not selected or "probe" in selected:
         total_checks += 1
-        problems = asyncio.run(_run_live_probe_self_test())
+        problems = check_probe_guard() + asyncio.run(_run_live_probe_self_test())
         if not problems:
             print("PASS  probe")
         else:
@@ -381,4 +503,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(encoding="utf-8", errors="replace")
     raise SystemExit(main())

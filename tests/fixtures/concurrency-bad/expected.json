@@ -1,6 +1,8 @@
 {
   "verdict": "NOT READY",
-  "args": ["--skip-migrations"],
+  "args": [
+    "--skip-migrations"
+  ],
   "must": [
     {
       "title": "Blocking synchronous call inside async def",
@@ -10,7 +12,7 @@
     },
     {
       "title": "Potential Read-Modify-Write race condition",
-      "level": "blocking",
+      "level": "warning",
       "detail_contains": "create_payment"
     },
     {
@@ -20,7 +22,7 @@
     },
     {
       "title": "Module-level mutable global state (multi-worker unsafe)",
-      "level": "blocking",
+      "level": "warning",
       "detail_contains": "RATE_LIMIT_CACHE"
     },
     {
@@ -30,7 +32,7 @@
     },
     {
       "title": "External HTTP call inside open DB transaction",
-      "level": "blocking",
+      "level": "warning",
       "detail_contains": "client.post"
     }
   ],

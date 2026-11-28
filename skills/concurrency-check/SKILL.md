@@ -29,7 +29,7 @@ Inspect every flagged `file:line`:
 
 ## 2. Live parallel burst probe (when a local/staging server is reachable)
 
-Never probe a production system without explicit permission. Against a local or staging server:
+Never probe a production system. The script enforces this: it refuses any host other than `localhost` / `127.0.0.1` / `::1` unless you pass `--allow-remote` (only for a staging server the user owns and names), and refuses POST/PUT/PATCH/DELETE or `--idempotency-check` unless you pass `--allow-writes` (only against a disposable test database). Ask the user before adding either flag. Against a local or staging server:
 
 1. **Read / latency scaling probe (event-loop block detection):**
    ```sh
@@ -39,7 +39,7 @@ Never probe a production system without explicit permission. Against a local or 
 
 2. **Double-click / idempotency burst probe (on a safe test `POST` endpoint):**
    ```sh
-   python <kit>/scripts/concurrency_probe.py --url http://127.0.0.1:8000/api/orders --method POST --body '{"item_id": 1, "qty": 1}' --header "Authorization: Bearer <test-token>" --levels 2,10 --idempotency-check --out <report_dir> --no-fail
+   python <kit>/scripts/concurrency_probe.py --url http://127.0.0.1:8000/api/orders --method POST --body '{"item_id": 1, "qty": 1}' --header "Authorization: Bearer <test-token>" --levels 2,10 --idempotency-check --allow-writes --out <report_dir> --no-fail
    ```
    Verify that 2 simultaneous requests with the same `Idempotency-Key` do **not** create two distinct rows or double-charge a wallet.
 

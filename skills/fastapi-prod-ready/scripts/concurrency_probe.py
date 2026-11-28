@@ -457,6 +457,42 @@ def _parse_headers(raw_headers: list[str]) -> dict[str, str]:
     return parsed
 
 
+LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "0.0.0.0"}
+WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+def probe_safety_refusal(
+    url: str,
+    method: str,
+    *,
+    idempotency_check: bool,
+    allow_remote: bool,
+    allow_writes: bool,
+) -> str | None:
+    """Why the live probe must not run against this target, or None if it may.
+
+    The probe fires up to 20+ simultaneous requests. Against production that is a
+    small load test, and with a write method it creates real orders/payments.
+    """
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return f"--url must be an http(s) URL, got {url!r}."
+    host = parsed.hostname.lower()
+    is_local = host in LOCAL_HOSTS or host.endswith(".localhost")
+    if not is_local and not allow_remote:
+        return (
+            f"{host} is not a local server. The probe sends bursts of parallel requests; "
+            "run it against a local or staging copy. Pass --allow-remote only for a staging server you own, never production."
+        )
+    if (method.upper() in WRITE_METHODS or idempotency_check) and not allow_writes:
+        what = "--idempotency-check sends duplicate POSTs" if idempotency_check else f"{method.upper()} requests write data"
+        return (
+            f"{what}, which creates real records on the target. "
+            "Use a disposable test database and pass --allow-writes to confirm."
+        )
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Static + live concurrency probe for FastAPI backends")
     parser.add_argument("--project", type=Path, default=None, help="Optional FastAPI project path for static AST concurrency scan")
@@ -470,10 +506,32 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, default=None, help="Output folder for CONCURRENCY_REPORT.md and concurrency_findings.json")
     parser.add_argument("--no-fail", action="store_true", help="Exit 0 even when blocking findings exist")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Print JSON payload to stdout")
+    parser.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help="Allow a --url that is not localhost / 127.0.0.1 / ::1 (only for a staging server you own)",
+    )
+    parser.add_argument(
+        "--allow-writes",
+        action="store_true",
+        help="Allow write requests (POST/PUT/PATCH/DELETE or --idempotency-check); they create real rows",
+    )
     args = parser.parse_args(argv)
 
     if args.project is None and args.url is None:
         parser.error("Provide at least --project or --url")
+
+    if args.url is not None:
+        refusal = probe_safety_refusal(
+            args.url,
+            args.method,
+            idempotency_check=args.idempotency_check,
+            allow_remote=args.allow_remote,
+            allow_writes=args.allow_writes,
+        )
+        if refusal:
+            print(f"Refused: {refusal}", file=sys.stderr)
+            return 2
 
     findings: list[Finding] = []
     if args.project is not None:
@@ -548,4 +606,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # Windows consoles default to a legacy code page (cp1252 / cp1254) that
+    # cannot print the report icons; write UTF-8 instead of crashing.
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(encoding="utf-8", errors="replace")
     raise SystemExit(main())

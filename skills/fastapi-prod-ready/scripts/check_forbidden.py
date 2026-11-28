@@ -55,19 +55,36 @@ PLACEHOLDER_SECRETS = {
 }
 
 
-def _is_git_ignored(root: Path, path: Path) -> bool:
-    if not (root / ".git").exists():
-        return False
+def _git(root: Path, *args: str) -> subprocess.CompletedProcess[str] | None:
     try:
-        proc = subprocess.run(
-            ["git", "-C", str(root), "check-ignore", "-q", str(path.relative_to(root))],
+        return subprocess.run(
+            ["git", "-C", str(root), *args],
             capture_output=True,
-            timeout=5,
+            text=True,
+            timeout=10,
             check=False,
         )
-        return proc.returncode == 0
-    except OSError:
-        return False
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _git_state(root: Path, path: Path) -> str:
+    """'tracked', 'ignored', 'untracked' or 'no-git'.
+
+    Asks git itself, so it also works when the audited folder is a
+    sub-directory of the repository (a `backend/` next to `mobile/`).
+    """
+    inside = _git(root, "rev-parse", "--is-inside-work-tree")
+    if inside is None or inside.returncode != 0 or inside.stdout.strip() != "true":
+        return "no-git"
+    rel = path.relative_to(root).as_posix()
+    tracked = _git(root, "ls-files", "--error-unmatch", "--", rel)
+    if tracked is not None and tracked.returncode == 0:
+        return "tracked"
+    ignored = _git(root, "check-ignore", "-q", "--", rel)
+    if ignored is not None and ignored.returncode == 0:
+        return "ignored"
+    return "untracked"
 
 
 def _is_main_guard(node: ast.If) -> bool:
@@ -111,6 +128,7 @@ def scan_forbidden(root: Path) -> tuple[list[Finding], int, int]:
     root = root.resolve()
 
     env_files: list[str] = []
+    unignored_env_files: list[str] = []
     hardcoded_secrets: list[str] = []
     tls_disabled: list[str] = []
     sql_injection: list[str] = []
@@ -127,8 +145,12 @@ def scan_forbidden(root: Path) -> tuple[list[Finding], int, int]:
         name = path.name
         is_env = (name == ".env" or (name.startswith(".env.") and not name.endswith((".example", ".sample", ".template"))))
         is_priv_key = name.endswith((".pem", ".key", ".p12"))
-        if (is_env or is_priv_key) and not _is_git_ignored(root, path):
-            env_files.append(rel_posix(path, root))
+        if is_env or is_priv_key:
+            state = _git_state(root, path)
+            if state == "tracked":
+                env_files.append(rel_posix(path, root))
+            elif state in ("untracked", "no-git"):
+                unignored_env_files.append(f"{rel_posix(path, root)} ({state})")
 
     for path in iter_python_files(root):
         lines = read_lines(path)
@@ -200,6 +222,7 @@ def scan_forbidden(root: Path) -> tuple[list[Finding], int, int]:
         return list(dict.fromkeys(items))
 
     env_files = _dedup(env_files)
+    unignored_env_files = _dedup(unignored_env_files)
     hardcoded_secrets = _dedup(hardcoded_secrets)
     tls_disabled = _dedup(tls_disabled)
     sql_injection = _dedup(sql_injection)
@@ -215,9 +238,21 @@ def scan_forbidden(root: Path) -> tuple[list[Finding], int, int]:
                 section="API Security & Ops",
                 level="blocking",
                 title="Committed .env or private key file in repository",
-                detail=f"Secret files present outside .gitignore: {', '.join(env_files)}.",
+                detail=f"Tracked by git (in the repository history): {', '.join(env_files)}.",
                 fix="Remove from git history, rotate all exposed credentials, keep only `.env.example`, and ignore `.env` / `*.pem` / `*.key` in `.gitignore`.",
                 locations=env_files,
+            )
+        )
+    if unignored_env_files:
+        findings.append(
+            Finding(
+                id="unignored-env-or-key",
+                section="API Security & Ops",
+                level="warning",
+                title=".env or private key file not ignored by git",
+                detail=f"Not committed, but nothing stops `git add .` from committing it: {', '.join(unignored_env_files)}.",
+                fix="Add `.env`, `.env.*` (except `.env.example`), `*.pem` and `*.key` to `.gitignore`.",
+                locations=[x.split(" (")[0] for x in unignored_env_files],
             )
         )
     if hardcoded_secrets:
@@ -294,7 +329,7 @@ def scan_forbidden(root: Path) -> tuple[list[Finding], int, int]:
         )
 
     blocking_count = len(env_files) + len(hardcoded_secrets) + len(tls_disabled) + len(sql_injection)
-    warning_count = len(raw_prints) + len(sensitive_logs) + len(empty_excepts)
+    warning_count = len(raw_prints) + len(sensitive_logs) + len(empty_excepts) + len(unignored_env_files)
     return findings, blocking_count, warning_count
 
 
@@ -321,4 +356,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # Windows consoles default to a legacy code page (cp1252 / cp1254) that
+    # cannot print the report icons; write UTF-8 instead of crashing.
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(encoding="utf-8", errors="replace")
     raise SystemExit(main())

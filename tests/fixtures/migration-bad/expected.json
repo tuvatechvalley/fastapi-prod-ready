@@ -3,7 +3,7 @@
   "must": [
     {
       "title": "Index creation/drop without CONCURRENTLY",
-      "level": "blocking",
+      "level": "warning",
       "detail_contains": "0002_bad_changes.py"
     },
     {
@@ -23,18 +23,18 @@
     },
     {
       "title": "Migration missing lock_timeout / statement_timeout",
-      "level": "blocking",
+      "level": "warning",
       "detail_contains": "0002_bad_changes.py",
       "detail_not_contains": "0003_no_autocommit.py"
     },
     {
       "title": "Empty or non-reversible downgrade()",
-      "level": "blocking",
+      "level": "warning",
       "detail_contains": "0002_bad_changes.py"
     },
     {
       "title": "ForeignKey column without index=True",
-      "level": "blocking",
+      "level": "warning",
       "detail_contains": "Payment.order_id",
       "detail_not_contains": "Payment.customer_id"
     }

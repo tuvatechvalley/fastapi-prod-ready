@@ -5,7 +5,9 @@
 ```sh
 python <skill>/scripts/backend_report.py <project> [--out <dir>] [--skip-migrations] [--no-fail]
 python <skill>/scripts/migration_audit.py <project> [--out <dir>] [--no-fail]
-python <skill>/scripts/concurrency_probe.py --project <project> [--url <endpoint> --levels 2,10,20] [--idempotency-check] [--out <dir>]
+python <skill>/scripts/concurrency_probe.py --project <project> [--url <endpoint> --levels 2,10,20] [--idempotency-check --allow-writes] [--allow-remote] [--out <dir>]
+# --url must be local unless --allow-remote (staging you own, never production);
+# write methods / --idempotency-check need --allow-writes (disposable test DB only).
 python <skill>/scripts/check_forbidden.py <project>
 python <skill>/scripts/verify.py <project> [--skip-tests] [--url <endpoint>]
 ```
@@ -25,6 +27,15 @@ Default report directory: `<project>/reports/fastapi-prod-ready/` (added to `.gi
 - **PostgreSQL & SQLAlchemy 2.0 (`ast_audit.py`):** `async_sessionmaker` missing `expire_on_commit=False`, `relationship()` missing `lazy="raise"` / async-safe loading, `Depends(get_db)` passed to `BackgroundTasks.add_task`, external HTTP calls inside `async with db.begin():`, `create_async_engine` missing `pool_pre_ping=True` / `statement_timeout` / pool sizing, ForeignKey columns without `index=True`.
 - **Alembic & SQL Migrations (`migration_audit.py`):** `op.create_index`/`drop_index` without `postgresql_concurrently=True` (and missing `autocommit_block()`), `op.add_column(..., nullable=False)` without `server_default`, destructive `drop_column`/`drop_table`/`alter_column(type_=...)`, missing `lock_timeout`/`statement_timeout`, empty `downgrade()`, unindexed FKs.
 - **API Security & Ops (`ast_audit.py` + `check_forbidden.py`):** missing `response_model`, unauthenticated or unscoped `/{id}` IDOR routes, `CORSMiddleware` wildcard + credentials, raw `str(e)`/`traceback` returned to clients, outbound HTTP without `timeout`, committed `.env`/keys, hardcoded secrets, `verify=False`, raw SQL interpolation, raw `print()`, PII/token logging, empty `except: pass`, root `Dockerfile`, `/healthz` vs DB-checked `/readyz`.
+
+## Severity rule
+
+A finding is ❌ **blocking** only when shipping it would crash or corrupt the running app, expose another user's data or a secret, or let a request hang a worker forever. Everything else is ⚠️ **warning**, including:
+
+- **Heuristics** (Read-Modify-Write suspects, module-level global state): the script cannot prove the race, so it never blocks on a guess. Upgrade one to blocking yourself only after you confirm the race on money, stock, bookings, quotas, sessions or rate limits.
+- **Operational hardening** (missing `lock_timeout`, index without `CONCURRENTLY`, column type change / table rewrite, `SET NOT NULL` after a backfill, empty `downgrade()`, FK without index, `lazy="raise"`, engine `pool_pre_ping`/`statement_timeout`, root `Dockerfile`, missing health endpoints): real advice, but the app runs correctly without it.
+
+Not flagged on purpose: per-process caches (`_key_cache`, a cached OAuth `_access_token`), `set[asyncio.Task]` registries, `HTTPException.detail` / project-defined exception messages returned by an exception handler, and `httpx` clients without `timeout=` (httpx defaults to 5 s).
 
 ## Mandatory manual semantic verification
 

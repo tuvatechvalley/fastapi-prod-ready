@@ -32,6 +32,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skip-tests", action="store_true", help="Skip running pytest")
     parser.add_argument("--skip-migrations", action="store_true", help="Skip migration checks")
     parser.add_argument("--url", type=str, default=None, help="Optional running endpoint URL for live concurrency probe")
+    parser.add_argument("--allow-remote", action="store_true", help="Let the live probe hit a non-local --url (staging you own, never production)")
     parser.add_argument("--out", type=Path, default=None, help="Output report directory")
     parser.add_argument("--no-fail", action="store_true", help="Always exit 0")
     args = parser.parse_args(argv)
@@ -90,13 +91,22 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.url:
         probe_script = Path(__file__).resolve().parent / "concurrency_probe.py"
+        probe_cmd = [sys.executable, str(probe_script), "--project", str(root), "--url", args.url, "--out", str(out_dir), "--no-fail"]
+        if args.allow_remote:
+            probe_cmd.append("--allow-remote")
         proc = subprocess.run(
-            [sys.executable, str(probe_script), "--project", str(root), "--url", args.url, "--out", str(out_dir), "--no-fail"],
+            probe_cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
-        gate_notes.append(f"concurrency_probe ({args.url}): wrote CONCURRENCY_REPORT.md (exit {proc.returncode})")
+        if proc.returncode == 2:
+            reason = (proc.stderr or "").strip().splitlines()[-1:] or ["unknown reason"]
+            gate_notes.append(f"concurrency_probe ({args.url}): skipped — {reason[0]}")
+        else:
+            gate_notes.append(f"concurrency_probe ({args.url}): wrote CONCURRENCY_REPORT.md (exit {proc.returncode})")
 
     for note in gate_notes:
         print(f"• {note}")
@@ -109,4 +119,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # Windows consoles default to a legacy code page (cp1252 / cp1254) that
+    # cannot print the report icons; write UTF-8 instead of crashing.
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(encoding="utf-8", errors="replace")
     raise SystemExit(main())
