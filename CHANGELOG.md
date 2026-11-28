@@ -4,6 +4,12 @@ Versions follow [semantic versioning](https://semver.org). While the version is 
 
 ## Unreleased
 
+- Agent skill directories (`.agents/`, `.claude/`, `.cursor/`, `.gemini/`, `.codex/`, `.windsurf/`, `fastapi-prod-ready/`) are now in `SKIP_DIRS`, so an installed skill copy never audits its own scripts or starter template.
+- `check_forbidden.py` now inspects type-annotated assignments (`ast.AnnAssign` and Pydantic `Field(default=...)`), catching hardcoded passwords in `BaseSettings` classes (`FIRST_ADMIN_PASSWORD: str = "..."`).
+- `ast_audit.py` flags synchronous SQLAlchemy `Session` parameters, `db.query(...)`, and synchronous file I/O (`open()`, `shutil.copyfileobj`, `Path.read_bytes/write_bytes`) inside `async def` functions, checks sync `create_engine` pool/timeout settings, and distinguishes `psycopg2` from async `psycopg`/`asyncpg`.
+- Critical `POST` idempotency keyword matching now uses token boundaries (`CRITICAL_POST_TOKEN_RE`) so `/notebooks` is no longer matched by `book`.
+- Two-step local variable/dict exception leaks (`checks["db"] = f"error: {exc}"` followed by `return {"checks": checks}`) are now tracked and flagged.
+- Expanded `RMW_STATE_NAMES` with `revoked`, `is_revoked`, `used_at`, `consumed`, `converted`, and `approved` (105 checks).
 - Routes report their full path including the `APIRouter(prefix=...)`; `Annotated[AsyncSession, Depends(...)]` aliases (`db: DB`) count as DB sessions; PgBouncer / transaction-pooler guide.
 - Health endpoints behind a router prefix (`/api/v1/healthz`) are recognised again. Generic names (`/status`, `/ping`) only count directly or behind `/api` / `/vN`, so `/orders/{id}/status` is not a health check.
 - `create_async_engine(poolclass=NullPool)` no longer asks for `pool_pre_ping` (no pooled connection to ping).

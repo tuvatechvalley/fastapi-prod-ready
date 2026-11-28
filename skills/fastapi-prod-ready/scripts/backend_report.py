@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -25,7 +26,7 @@ def detect_stack(root: Path) -> dict[str, object]:
     return {
         "fastapi": "fastapi" in dep_text,
         "sqlalchemy": "sqlalchemy" in dep_text,
-        "asyncpg": "asyncpg" in dep_text or "psycopg" in dep_text,
+        "asyncpg": bool(re.search(r"\b(?:asyncpg|aiopg|psycopg(?![0-9]))\b", dep_text)),
         "alembic": has_alembic or "alembic" in dep_text,
         "pydantic_settings": "pydantic-settings" in dep_text or "pydantic_settings" in dep_text,
         "dockerfile": has_dockerfile,

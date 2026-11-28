@@ -141,6 +141,24 @@
       "level": "blocking",
       "detail_contains": "security.py:35 (jose_jwt.decode: no algorithms= list)",
       "detail_not_contains": "security.py:29"
+    },
+    {
+      "title": "Hardcoded secret or database credential in source code",
+      "level": "blocking",
+      "detail_contains": "FIRST_ADMIN_PASSWORD",
+      "detail_not_contains": "DEV_PASSWORD"
+    },
+    {
+      "title": "Critical POST endpoint without idempotency protection",
+      "level": "warning",
+      "detail_contains": "/payments/",
+      "detail_not_contains": "/notebooks"
+    },
+    {
+      "title": "Raw exception or traceback returned to client",
+      "level": "blocking",
+      "detail_contains": "leaky_health",
+      "detail_not_contains": "tutar_guncelle"
     }
   ],
   "must_not": [
@@ -161,7 +179,7 @@
     }
   ],
   "forbidden": {
-    "blocking": 2,
+    "blocking": 3,
     "warnings": 0
   },
   "accepted_contains": [

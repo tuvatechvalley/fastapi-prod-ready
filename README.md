@@ -6,10 +6,10 @@ An open-source agent skill bundle in the [Agent Skills](https://agentskills.io) 
 - 🐘 **PostgreSQL + SQLAlchemy 2.0 (async) discipline**: catches missing `expire_on_commit=False`, hidden N+1 / `MissingGreenlet` (`lazy="raise"`), `Depends(get_db)` (including `Annotated` aliases) passed into `BackgroundTasks`, external HTTP calls holding DB transactions open, missing engine pool/timeout settings, PgBouncer transaction-pooler pitfalls, and unindexed Foreign Keys.
 - 🔄 **Zero-downtime Alembic & SQL migrations**: catches `op.create_index` without `postgresql_concurrently=True` + `autocommit_block()`, unsafe `NOT NULL` additions vs backfilled `SET NOT NULL` table scans, table-rewriting column type changes (while allowing zero-rewrite `VARCHAR` widening), destructive `drop_column` / `drop_table`, missing `lock_timeout` / `statement_timeout`, and empty `downgrade()` — with `--migrations-since <rev>` to skip migrations already live in production.
 - 🔐 **API security & live operations**: flags unauthenticated or unscoped `/{id}` IDOR routes, `jwt.decode` without signature verification or `algorithms=`, wildcard CORS with credentials, raw DB/driver `str(e)` leaks (while allowing project domain exceptions), unbounded `?limit=` page sizes, `requests`/`urllib` calls without `timeout`, `print()` & PII/token logging, committed or unignored `.env`/keys, root `Dockerfile`, and missing `/healthz` vs DB-checked `/readyz` separation.
-- 🎯 **Built for low false-positive noise**: strict severity rule (`❌ Blocking` only on crash, data/secret exposure, or infinite worker hang; heuristics and operational hardening are `⚠️ Warning`), `# prod-ready:allow <reason>` audit trail in the final report, and **102 regression checks** with paired decoys tested against real backends.
+- 🎯 **Built for low false-positive noise**: strict severity rule (`❌ Blocking` only on crash, data/secret exposure, or infinite worker hang; heuristics and operational hardening are `⚠️ Warning`), `# prod-ready:allow <reason>` audit trail in the final report, and **105 regression checks** with paired decoys tested against real backends.
 - 🐍 **Zero external dependencies**: every script in `skills/fastapi-prod-ready/scripts/` uses **Python 3.11+ standard library only** (`ast`, `asyncio`, `ssl`, `re`, `json`, `pathlib`, `urllib`) — zero `pip install` on Windows, macOS, and Linux.
 
-> **Status: 0.1.1.** Calibrated against real FastAPI + PostgreSQL backends (102 regression and decoy checks). Report false alarms or missed bugs via the issue templates. See [CHANGELOG.md](CHANGELOG.md).
+> **Status: 0.1.1.** Calibrated against real FastAPI + PostgreSQL backends (105 regression and decoy checks). Report false alarms or missed bugs via the issue templates. See [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
@@ -173,7 +173,7 @@ After running `install.py .` (which copies the zero-dependency scripts into `too
 ## Tests
 
 ```sh
-python tests/run.py                 # all 102 checks: fixtures + decoys + git + health + since + install + live probe
+python tests/run.py                 # all 105 checks: fixtures + decoys + git + health + since + install + live probe
 python tests/run.py clean           # clean project + decoys (zero false positives)
 python tests/run.py decoys          # paired real bugs vs look-alike safe code (Annotated aliases, custom errors, caches, JWT, pagination)
 python tests/run.py planted         # planted security, SQLAlchemy, and ops bugs

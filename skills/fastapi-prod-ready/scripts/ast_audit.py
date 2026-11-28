@@ -38,6 +38,17 @@ SKIP_DIRS = {
     ".tox",
     ".eggs",
     "site-packages",
+    ".agents",
+    ".agent",
+    ".claude",
+    ".claude-plugin",
+    ".cursor",
+    ".gemini",
+    ".codex",
+    ".windsurf",
+    ".github",
+    "fastapi-prod-ready",
+    "fastapi_prod_ready",
 }
 
 ALLOW_MARKER_RE = re.compile(r"#\s*(?:prod-ready|forbidden):allow\b")
@@ -66,6 +77,15 @@ CRITICAL_POST_KEYWORDS = (
     "wallet",
 )
 
+CRITICAL_POST_TOKEN_RE = re.compile(
+    r"(?:^|[/_\-\s])(?:"
+    r"orders?|pay|payments?|charges?|transfers?|withdraw(?:al)?s?|deposits?|"
+    r"refunds?|checkouts?|purchases?|bookings?|book|appointments?|redeem|"
+    r"coupons?|invoices?|subscri(?:be|ptions?)|wallets?"
+    r")(?:$|[/_\-\s])",
+    re.IGNORECASE,
+)
+
 RMW_STATE_NAMES = {
     "balance",
     "stock",
@@ -89,6 +109,12 @@ RMW_STATE_NAMES = {
     "inventory",
     "limit",
     "points",
+    "revoked",
+    "is_revoked",
+    "used_at",
+    "consumed",
+    "converted",
+    "approved",
 }
 
 GLOBAL_STATE_HINTS = (
@@ -793,8 +819,11 @@ def _extract_exception_var_names(tree: ast.AST, safe_exceptions: set[str] | None
     return names
 
 
-def _expr_leaks_exception(node: ast.AST, exc_vars: set[str]) -> bool:
+def _expr_leaks_exception(node: ast.AST, exc_vars: set[str], tainted_vars: set[str] | None = None) -> bool:
+    tainted = tainted_vars or set()
     for sub in ast.walk(node):
+        if isinstance(sub, ast.Name) and sub.id in tainted:
+            return True
         if isinstance(sub, ast.Call):
             fname = dotted_name(sub.func)
             if fname in {"str", "repr"} and sub.args:
@@ -825,6 +854,25 @@ def _expr_leaks_exception(node: ast.AST, exc_vars: set[str]) -> bool:
             if sub.attr in LEAKY_EXCEPTION_ATTRS:
                 return True
     return False
+
+
+def _collect_tainted_leak_vars(func: ast.FunctionDef | ast.AsyncFunctionDef, exc_vars: set[str]) -> set[str]:
+    """Local variables/dicts assigned a raw exception string (`checks['db'] = f'{exc}'`)."""
+    tainted: set[str] = set()
+    for sub in ast.walk(func):
+        val: ast.AST | None = None
+        targets: list[ast.AST] = []
+        if isinstance(sub, ast.Assign):
+            targets, val = sub.targets, sub.value
+        elif isinstance(sub, ast.AnnAssign) and sub.value is not None:
+            targets, val = [sub.target], sub.value
+        if val is not None and _expr_leaks_exception(val, exc_vars, tainted):
+            for t in targets:
+                if isinstance(t, ast.Name):
+                    tainted.add(t.id)
+                elif isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name):
+                    tainted.add(t.value.id)
+    return tainted
 
 
 def _is_pydantic_or_schema_annotation(ann: ast.AST | None) -> bool:
@@ -1021,7 +1069,10 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
                         if const_bool(eoc) is not False:
                             missing_expire_on_commit.append(f"{rel}:{node.lineno}")
 
-                if base_fname == "create_async_engine" and not is_line_allowed(lines, node.lineno):
+                if base_fname in {"create_async_engine", "create_engine"} and not is_line_allowed(lines, node.lineno):
+                    first_arg_str = const_str(node.args[0]) if node.args else ""
+                    if first_arg_str and first_arg_str.startswith("sqlite"):
+                        continue
                     pre_ping = const_bool(get_kwarg(node, "pool_pre_ping"))
                     poolclass = dotted_name(get_kwarg(node, "poolclass"))
                     uses_null_pool = poolclass.endswith("NullPool")
@@ -1131,6 +1182,15 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
 
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 if isinstance(node, ast.AsyncFunctionDef):
+                    sync_session_params: set[str] = set()
+                    for arg, _def in _function_param_defaults(node):
+                        ann_base = dotted_name(arg.annotation).split(".")[-1]
+                        if ann_base == "Session":
+                            sync_session_params.add(arg.arg)
+                    for sp in sync_session_params:
+                        if not is_line_allowed(lines, node.lineno):
+                            blocking_calls.append(f"{rel}:{node.lineno} (sync SQLAlchemy Session '{sp}' in async def {node.name})")
+
                     for sub in iter_body_without_nested_sync_defs(node):
                         if isinstance(sub, ast.Call) and not is_line_allowed(lines, sub.lineno):
                             mod, attr = resolve_call(sub, mod_aliases, sym_imports)
@@ -1139,8 +1199,18 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
                                 blocked_label = f"{mod}.{attr}"
                             elif not mod and attr in BLOCKING_BARE_NAMES:
                                 blocked_label = attr
+                            elif not mod and attr == "open":
+                                blocked_label = "open"
+                            elif mod == "shutil" and attr in {"copyfileobj", "copy", "copy2", "copyfile", "rmtree"}:
+                                blocked_label = f"shutil.{attr}"
                             elif mod == "sqlalchemy" and attr == "create_engine":
                                 blocked_label = "sqlalchemy.create_engine"
+                            elif isinstance(sub.func, ast.Attribute) and sub.func.attr in {"read_bytes", "write_bytes", "read_text", "write_text"}:
+                                blocked_label = f"Path.{sub.func.attr}"
+                            elif isinstance(sub.func, ast.Attribute) and sub.func.attr == "query":
+                                recv = dotted_name(sub.func.value).lower()
+                                if recv in sync_session_params or recv in {"db", "session", "sess"}:
+                                    blocked_label = f"{dotted_name(sub.func)} (sync ORM query)"
                             elif isinstance(sub.func, ast.Attribute) and sub.func.attr in {"hash", "verify"}:
                                 recv = dotted_name(sub.func.value).lower()
                                 if any(k in recv for k in ("pwd", "passlib", "crypt", "bcrypt", "argon")):
@@ -1164,15 +1234,16 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
                     if not handled or not all(t in safe_exceptions for t in handled):
                         exc_vars.add(node.args.args[1].arg)
                 if exc_vars:
+                    tainted_vars = _collect_tainted_leak_vars(node, exc_vars)
                     for sub in ast.walk(node):
                         if isinstance(sub, ast.Call) and not is_line_allowed(lines, sub.lineno):
                             cname = dotted_name(sub.func).split(".")[-1]
                             if cname in {"JSONResponse", "PlainTextResponse", "HTMLResponse", "HTTPException"}:
-                                if _expr_leaks_exception(sub, exc_vars):
+                                if _expr_leaks_exception(sub, exc_vars, tainted_vars):
                                     raw_exc_leaks.append(f"{rel}:{sub.lineno} ({cname} in {node.name})")
                         elif isinstance(sub, ast.Return) and sub.value is not None and not is_line_allowed(lines, sub.lineno):
-                            if is_exc_handler or extract_route_info(node) is not None:
-                                if _expr_leaks_exception(sub.value, exc_vars):
+                            if is_exc_handler or extract_route_info(node, router_prefixes) is not None:
+                                if _expr_leaks_exception(sub.value, exc_vars, tainted_vars):
                                     raw_exc_leaks.append(f"{rel}:{sub.lineno} (return in {node.name})")
 
                 route = extract_route_info(node, router_prefixes)
@@ -1239,7 +1310,7 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
 
                     if method == "POST" and not is_line_allowed(lines, node.lineno):
                         combined = f"{route_path} {node.name}".lower()
-                        if any(k in combined for k in CRITICAL_POST_KEYWORDS):
+                        if CRITICAL_POST_TOKEN_RE.search(combined):
                             func_dump = ast.dump(node).lower()
                             has_idemp = any(
                                 k in func_dump

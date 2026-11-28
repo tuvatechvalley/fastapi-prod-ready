@@ -205,9 +205,17 @@ def scan_forbidden(root: Path) -> tuple[list[Finding], int, int]:
         jwt_names = _jwt_module_aliases(tree)
 
         for node in ast.walk(tree):
-            if isinstance(node, ast.Assign):
-                if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str) and not is_line_allowed(lines, node.lineno):
-                    val = node.value.value.strip()
+            if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                assign_targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                val_node = node.value
+                # Unwrap Pydantic Field("secret") or Field(default="secret")
+                if isinstance(val_node, ast.Call) and dotted_name(val_node.func).split(".")[-1] == "Field":
+                    if val_node.args and isinstance(val_node.args[0], ast.Constant):
+                        val_node = val_node.args[0]
+                    elif get_kwarg(val_node, "default") is not None:
+                        val_node = get_kwarg(val_node, "default")
+                if isinstance(val_node, ast.Constant) and isinstance(val_node.value, str) and not is_line_allowed(lines, node.lineno):
+                    val = val_node.value.strip()
                     matched_pat = False
                     for label, pat in HARDCODED_SECRET_PATTERNS:
                         if pat.search(val):
@@ -215,7 +223,7 @@ def scan_forbidden(root: Path) -> tuple[list[Finding], int, int]:
                             matched_pat = True
                             break
                     if not matched_pat and len(val) >= 8 and val.lower() not in PLACEHOLDER_SECRETS:
-                        for t in node.targets:
+                        for t in assign_targets:
                             tname = dotted_name(t)
                             if tname and SENSITIVE_VAR_RE.search(tname) and not val.startswith(("${", "env:", "os.")):
                                 hardcoded_secrets.append(f"{rel}:{node.lineno} (hardcoded {tname})")

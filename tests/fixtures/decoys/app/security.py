@@ -58,3 +58,27 @@ async def list_events(limit: int = 50) -> list:
     # DECOY: clamped in the body.
     limit = min(limit, 100)
     return []
+
+
+class Settings:
+    # REAL: type-annotated hardcoded password in settings (ast.AnnAssign)
+    FIRST_ADMIN_PASSWORD: str = "admin123"
+    # DECOY: placeholder password must not be flagged
+    DEV_PASSWORD: str = "change-me"
+
+
+# DECOY: POST /notebooks contains substring 'book' but is NOT a booking/payment endpoint!
+@router.post("/notebooks", response_model=dict)
+async def create_notebook() -> dict:
+    return {"id": 1}
+
+
+# REAL: two-step local dict exception leak (`checks["db"] = f"error: {exc}"` -> `return {"checks": checks}`)
+@router.get("/health-leaky", response_model=dict)
+async def leaky_health() -> dict:
+    checks: dict[str, str] = {}
+    try:
+        checks["db"] = "ok"
+    except Exception as exc:
+        checks["db"] = f"error: {exc}"
+    return {"checks": checks}
