@@ -295,6 +295,25 @@ def iter_python_files(root: Path, *, include_tests: bool = False, include_alembi
     return result
 
 
+def collect_accepted(root: Path) -> list[dict[str, str]]:
+    """Every `# prod-ready:allow <reason>` (or `# forbidden:allow`) in the project.
+
+    The marker silences the finding on that line (or the next one), so the
+    report lists each one with its reason: a decision stays visible instead
+    of disappearing.
+    """
+    root = root.resolve()
+    accepted: list[dict[str, str]] = []
+    for path in iter_python_files(root, include_alembic=True):
+        for lineno, line in enumerate(read_lines(path), start=1):
+            m = ALLOW_MARKER_RE.search(line)
+            if not m:
+                continue
+            reason = line[m.end():].strip().lstrip("-–—:").strip()
+            accepted.append({"location": f"{rel_posix(path, root)}:{lineno}", "reason": reason})
+    return accepted
+
+
 def read_lines(path: Path) -> list[str]:
     try:
         return path.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -549,6 +568,37 @@ def _has_depends_call(node: ast.AST | None) -> bool:
         if isinstance(sub, ast.Call) and dotted_name(sub.func).endswith(("Depends", "Security")):
             return True
     return False
+
+
+LIMIT_PARAM_NAMES = {"limit", "page_size", "per_page", "pagesize", "size", "take", "adet", "sayfa_boyutu"}
+
+
+def _is_unbounded_limit_param(
+    arg: ast.arg, default: ast.AST | None, func: ast.FunctionDef | ast.AsyncFunctionDef
+) -> bool:
+    """A page-size query parameter (`limit: int = 100`) with no upper bound.
+
+    Bounded when `Query(le=...)` / `lt=` / `conint(le=...)` / `annotated_types.Le`
+    appears in the annotation or default, or the body clamps it with `min(limit, …)`.
+    """
+    if arg.arg.lower() not in LIMIT_PARAM_NAMES:
+        return False
+    ann_src = ast.dump(arg.annotation) if arg.annotation is not None else ""
+    if "Name(id='int'" not in ann_src and "conint" not in ann_src:
+        return False
+    for part in (arg.annotation, default):
+        if part is None:
+            continue
+        for sub in ast.walk(part):
+            if isinstance(sub, ast.keyword) and sub.arg in {"le", "lt"}:
+                return False
+            if isinstance(sub, ast.Call) and dotted_name(sub.func).split(".")[-1] in {"Le", "Lt", "Interval"}:
+                return False
+    for sub in ast.walk(func):
+        if isinstance(sub, ast.Call) and dotted_name(sub.func) == "min":
+            if any(isinstance(a, ast.Name) and a.id == arg.arg for a in sub.args):
+                return False
+    return True
 
 
 def _function_param_defaults(func: ast.FunctionDef | ast.AsyncFunctionDef) -> list[tuple[ast.arg, ast.AST | None]]:
@@ -873,6 +923,7 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
     unindexed_fk_locs: list[str] = []
 
     missing_response_model: list[str] = []
+    unbounded_limits: list[str] = []
     idor_no_auth: list[str] = []
     idor_no_owner: list[str] = []
     unsafe_cors_locs: list[str] = []
@@ -1168,6 +1219,12 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
                             has_auth_dep = True
                         if dotted_name(arg.annotation).split(".")[-1] in auth_aliases:
                             has_auth_dep = True
+                        if (
+                            method == "GET"
+                            and not is_line_allowed(lines, node.lineno)
+                            and _is_unbounded_limit_param(arg, default, node)
+                        ):
+                            unbounded_limits.append(f"{rel}:{node.lineno} ({method} {route_path or node.name}: {arg.arg})")
 
                     if bg_params and db_params:
                         for sub in ast.walk(node):
@@ -1201,7 +1258,10 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
                         status_kw = get_kwarg(dec_call, "status_code")
                         is_204 = const_int(status_kw) == 204 or "204" in dotted_name(status_kw)
                         resp_cls = dotted_name(get_kwarg(dec_call, "response_class")).split(".")[-1]
-                        is_health = norm_path in (HEALTH_LIVENESS_PATHS | HEALTH_READINESS_PATHS | HEALTH_GENERIC_PATHS | {"/metrics"})
+                        is_health = (
+                            _health_path_matches(norm_path, HEALTH_LIVENESS_PATHS | HEALTH_READINESS_PATHS)
+                            or _health_path_matches(norm_path, HEALTH_GENERIC_PATHS | {"/metrics"}, generic=True)
+                        )
                         has_resp_model = get_kwarg(dec_call, "response_model") is not None
                         if not is_204 and resp_cls not in NON_JSON_RESPONSE_CLASSES and not is_health:
                             if not has_resp_model and not _is_pydantic_or_schema_annotation(node.returns):
@@ -1385,6 +1445,19 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
                 detail=f"Routes without `response_model` (or a Pydantic return schema) risk leaking sensitive ORM fields such as password hashes or internal flags: {', '.join(missing_response_model)}.",
                 fix="Declare an explicit Pydantic output schema via `response_model=MyResponse` or a typed return annotation `-> MyResponse`.",
                 locations=missing_response_model,
+            )
+        )
+
+    if unbounded_limits:
+        findings.append(
+            Finding(
+                id="unbounded-page-size",
+                section="API Security & Ops",
+                level="warning",
+                title="List endpoint page size has no upper bound",
+                detail=f"A client can send `?limit=1000000` and make one request load the whole table into memory: {', '.join(unbounded_limits)}.",
+                fix="Cap it in the signature, e.g. `limit: int = Query(50, ge=1, le=200)`, or clamp it with `min(limit, 200)`.",
+                locations=unbounded_limits,
             )
         )
 

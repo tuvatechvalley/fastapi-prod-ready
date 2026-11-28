@@ -17,6 +17,8 @@ Goal: catch PostgreSQL locking, table-rewrite, rollback, and missing-index hazar
 python <kit>/scripts/migration_audit.py <project> --out <report_dir> --no-fail
 ```
 
+If the user tells you which revision is live in production, add `--since <revision>` so only newer, still-changeable migrations are audited.
+
 This scans `alembic/versions/*.py`, `*.sql`, `alembic/env.py`, and SQLAlchemy ORM models with Python `ast` (zero external packages) and writes `MIGRATION_REPORT.md` and `migration_findings.json`.
 
 ## 2. Verify each finding in context

@@ -30,6 +30,37 @@ import ast_audit  # noqa: E402
 import concurrency_probe  # noqa: E402
 
 
+def check_migrations_since() -> list[str]:
+    """--migrations-since skips applied migrations and rejects unknown revisions."""
+    import migration_audit
+
+    problems: list[str] = []
+    decoys = FIXTURES_DIR / "decoys"
+    dest = "Destructive or table-rewriting migration operation"
+
+    def titles(since: str | None) -> set[str]:
+        return {f.title for f in migration_audit.audit_migrations(decoys, since=since)}
+
+    if dest not in titles("0001"):
+        problems.append("--migrations-since 0001 should still audit 0002 (it comes after 0001)")
+    after_head = titles("0002")
+    if dest in after_head:
+        problems.append("--migrations-since 0002 still reported migration 0002, which is already applied")
+    if "No migrations newer than the given revision" not in after_head:
+        problems.append("--migrations-since at head should say there are no newer migrations")
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPTS / "migration_audit.py"), str(decoys), "--since", "nope"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if proc.returncode != 2:
+        problems.append(f"unknown --since revision should exit 2, got {proc.returncode}: {proc.stderr[-200:]}")
+    return problems
+
+
 def check_health_paths() -> list[str]:
     """Health probes behind a router prefix still count; business routes do not."""
     live, ready, generic = ast_audit.HEALTH_LIVENESS_PATHS, ast_audit.HEALTH_READINESS_PATHS, ast_audit.HEALTH_GENERIC_PATHS
@@ -136,6 +167,15 @@ def run_fixture(fixture_dir: Path) -> tuple[int, list[str]]:
                 problems.append(
                     f'false positive: "{spec["title"]}" reported as {got_levels}: {found[0].get("detail")}'
                 )
+
+        accepted = [f"{a['location']}: {a['reason']}" for a in report.get("accepted", [])]
+        for want_accepted in expected.get("accepted_contains", []):
+            checks += 1
+            if not any(want_accepted in a for a in accepted):
+                problems.append(f"accepted list misses {want_accepted!r}: {accepted}")
+            report_md = (out_dir / "BACKEND_REPORT.md").read_text(encoding="utf-8")
+            if want_accepted.split(": ", 1)[-1] not in report_md:
+                problems.append(f"BACKEND_REPORT.md does not show accepted reason {want_accepted!r}")
 
         if "forbidden" in expected:
             checks += 1
@@ -476,6 +516,17 @@ def main(argv: list[str] | None = None) -> int:
             print(f"FAIL  {fdir.name}")
             for p in problems:
                 print("      - " + p.replace("\n", "\n        "))
+
+    if not selected or "since" in selected:
+        total_checks += 1
+        problems = check_migrations_since()
+        if not problems:
+            print("PASS  since")
+        else:
+            failed += 1
+            print("FAIL  since")
+            for p in problems:
+                print(f"      - {p}")
 
     if not selected or "health" in selected:
         total_checks += 1

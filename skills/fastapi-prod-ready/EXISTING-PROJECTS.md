@@ -42,4 +42,16 @@ async def get_public_item(item_id: int, db: AsyncSession = Depends(get_db)):
     ...
 ```
 
+Always write the reason after the marker. `BACKEND_REPORT.md` lists every marker with its reason under **Accepted on purpose**, so the decision stays visible to reviewers; a marker without a reason is shown as such.
+
 Never add `# prod-ready:allow` to hide a real race condition, SQL injection, or secret leak.
+
+## 4. Already-applied migrations
+
+Migrations that already ran in production cannot be changed, so re-reporting them on every audit is noise. Pass the revision that is live in production (`alembic current` on the server) and only the migrations after it are audited:
+
+```sh
+python <kit>/scripts/backend_report.py <project> --migrations-since <revision>
+```
+
+Plain `.sql` files carry no revision order and are skipped in this mode. Ask the user for the production revision; never guess it.

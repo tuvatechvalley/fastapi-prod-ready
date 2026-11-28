@@ -10,8 +10,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+from ast_audit import collect_accepted
 from backend_report import collect_all_findings, compute_verdict, detect_stack, render_backend_report
-from migration_audit import render_markdown as render_migration_md
+from migration_audit import UnknownRevisionError, render_markdown as render_migration_md
 
 
 def _run_optional_tool(cmd: list[str], cwd: Path, label: str) -> tuple[bool | None, str]:
@@ -31,6 +32,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("project", nargs="?", type=Path, default=Path("."), help="Target project directory (default: .)")
     parser.add_argument("--skip-tests", action="store_true", help="Skip running pytest")
     parser.add_argument("--skip-migrations", action="store_true", help="Skip migration checks")
+    parser.add_argument("--migrations-since", default=None, help="Only audit Alembic migrations after this revision")
     parser.add_argument("--url", type=str, default=None, help="Optional running endpoint URL for live concurrency probe")
     parser.add_argument("--allow-remote", action="store_true", help="Let the live probe hit a non-local --url (staging you own, never production)")
     parser.add_argument("--out", type=Path, default=None, help="Output report directory")
@@ -64,10 +66,17 @@ def main(argv: list[str] | None = None) -> int:
             gate_failed = True
 
     stack = detect_stack(root)
-    findings, mig_findings, forbidden_counts = collect_all_findings(root, skip_migrations=args.skip_migrations)
+    try:
+        findings, mig_findings, forbidden_counts = collect_all_findings(
+            root, skip_migrations=args.skip_migrations, migrations_since=args.migrations_since
+        )
+    except UnknownRevisionError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
     verdict = compute_verdict(findings)
+    accepted = collect_accepted(root)
 
-    report_md = render_backend_report(root, stack, findings, gate_notes=gate_notes)
+    report_md = render_backend_report(root, stack, findings, gate_notes=gate_notes, accepted=accepted)
     (out_dir / "BACKEND_REPORT.md").write_text(report_md, encoding="utf-8")
 
     payload = {
@@ -82,6 +91,7 @@ def main(argv: list[str] | None = None) -> int:
             "ok": sum(1 for f in findings if f.level == "ok"),
         },
         "forbidden": forbidden_counts,
+        "accepted": accepted,
         "items": [f.to_dict() for f in findings],
     }
     (out_dir / "findings.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")

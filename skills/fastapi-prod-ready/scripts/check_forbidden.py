@@ -124,6 +124,45 @@ def _call_logs_sensitive_data(call: ast.Call) -> bool:
     return False
 
 
+def _jwt_module_aliases(tree: ast.AST) -> set[str]:
+    """Local names of the PyJWT / python-jose `jwt` module (`import jwt as pyjwt`,
+    `from jose import jwt as jose_jwt`)."""
+    names = {"jwt"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name in {"jwt", "jose.jwt"} and alias.asname:
+                    names.add(alias.asname)
+        elif isinstance(node, ast.ImportFrom) and node.module == "jose":
+            for alias in node.names:
+                if alias.name == "jwt":
+                    names.add(alias.asname or "jwt")
+    return names
+
+
+def _jwt_decode_problem(node: ast.Call, fname: str, jwt_names: set[str] | None = None) -> str | None:
+    """Why a PyJWT / python-jose `jwt.decode(...)` call accepts forged tokens, or None."""
+    receiver, _, attr = fname.rpartition(".")
+    if attr != "decode" or not (receiver in (jwt_names or {"jwt"}) or receiver.endswith(".jwt")):
+        return None
+    if const_bool(get_kwarg(node, "verify")) is False:
+        return "verify=False"
+    options = get_kwarg(node, "options")
+    if isinstance(options, ast.Dict):
+        for key, value in zip(options.keys, options.values):
+            if const_str(key) == "verify_signature" and const_bool(value) is False:
+                return "verify_signature=False"
+    algorithms = get_kwarg(node, "algorithms")
+    if algorithms is None and len(node.args) >= 3:
+        algorithms = node.args[2]  # decode(token, key, algorithms) in PyJWT and python-jose
+    if algorithms is None:
+        return "no algorithms= list"
+    items = algorithms.elts if isinstance(algorithms, (ast.List, ast.Tuple, ast.Set)) else [algorithms]
+    if any((const_str(i) or "").lower() == "none" for i in items):
+        return "algorithm 'none' allowed"
+    return None
+
+
 def scan_forbidden(root: Path) -> tuple[list[Finding], int, int]:
     root = root.resolve()
 
@@ -131,6 +170,7 @@ def scan_forbidden(root: Path) -> tuple[list[Finding], int, int]:
     unignored_env_files: list[str] = []
     hardcoded_secrets: list[str] = []
     tls_disabled: list[str] = []
+    jwt_unverified: list[str] = []
     sql_injection: list[str] = []
     raw_prints: list[str] = []
     sensitive_logs: list[str] = []
@@ -162,6 +202,7 @@ def scan_forbidden(root: Path) -> tuple[list[Finding], int, int]:
             continue
 
         main_guard_lines = _collect_main_guard_lines(tree)
+        jwt_names = _jwt_module_aliases(tree)
 
         for node in ast.walk(tree):
             if isinstance(node, ast.Assign):
@@ -195,7 +236,10 @@ def scan_forbidden(root: Path) -> tuple[list[Finding], int, int]:
                 if fname == "print" and node.lineno not in main_guard_lines:
                     raw_prints.append(f"{rel}:{node.lineno}")
 
-                if const_bool(get_kwarg(node, "verify")) is False:
+                jwt_problem = _jwt_decode_problem(node, fname, jwt_names)
+                if jwt_problem:
+                    jwt_unverified.append(f"{rel}:{node.lineno} ({fname}: {jwt_problem})")
+                elif const_bool(get_kwarg(node, "verify")) is False:
                     tls_disabled.append(f"{rel}:{node.lineno} ({fname})")
 
                 if base in {"text", "execute", "exec_driver_sql"} and node.args:
@@ -225,6 +269,7 @@ def scan_forbidden(root: Path) -> tuple[list[Finding], int, int]:
     unignored_env_files = _dedup(unignored_env_files)
     hardcoded_secrets = _dedup(hardcoded_secrets)
     tls_disabled = _dedup(tls_disabled)
+    jwt_unverified = _dedup(jwt_unverified)
     sql_injection = _dedup(sql_injection)
     raw_prints = _dedup(raw_prints)
     sensitive_logs = _dedup(sensitive_logs)
@@ -279,6 +324,18 @@ def scan_forbidden(root: Path) -> tuple[list[Finding], int, int]:
                 locations=tls_disabled,
             )
         )
+    if jwt_unverified:
+        findings.append(
+            Finding(
+                id="jwt-unverified",
+                section="API Security & Ops",
+                level="blocking",
+                title="JWT decoded without signature or algorithm check",
+                detail=f"Anyone can forge a token that this code accepts (signature off, `none` allowed, or no `algorithms=` list): {', '.join(jwt_unverified)}.",
+                fix="Pass the key and an explicit list, e.g. `jwt.decode(token, key, algorithms=[\"HS256\"])`. To read the `kid` before verifying use `jwt.get_unverified_header()`; if an unverified read is really needed, mark the line `# prod-ready:allow <reason>`.",
+                locations=jwt_unverified,
+            )
+        )
     if sql_injection:
         findings.append(
             Finding(
@@ -328,7 +385,7 @@ def scan_forbidden(root: Path) -> tuple[list[Finding], int, int]:
             )
         )
 
-    blocking_count = len(env_files) + len(hardcoded_secrets) + len(tls_disabled) + len(sql_injection)
+    blocking_count = len(env_files) + len(hardcoded_secrets) + len(tls_disabled) + len(jwt_unverified) + len(sql_injection)
     warning_count = len(raw_prints) + len(sensitive_logs) + len(empty_excepts) + len(unignored_env_files)
     return findings, blocking_count, warning_count
 

@@ -3,13 +3,13 @@
 ## Automated commands (zero external dependencies)
 
 ```sh
-python <skill>/scripts/backend_report.py <project> [--out <dir>] [--skip-migrations] [--no-fail]
-python <skill>/scripts/migration_audit.py <project> [--out <dir>] [--no-fail]
+python <skill>/scripts/backend_report.py <project> [--out <dir>] [--skip-migrations] [--migrations-since <rev>] [--no-fail]
+python <skill>/scripts/migration_audit.py <project> [--out <dir>] [--since <rev>] [--no-fail]
 python <skill>/scripts/concurrency_probe.py --project <project> [--url <endpoint> --levels 2,10,20] [--idempotency-check --allow-writes] [--allow-remote] [--out <dir>]
 # --url must be local unless --allow-remote (staging you own, never production);
 # write methods / --idempotency-check need --allow-writes (disposable test DB only).
 python <skill>/scripts/check_forbidden.py <project>
-python <skill>/scripts/verify.py <project> [--skip-tests] [--url <endpoint>]
+python <skill>/scripts/verify.py <project> [--skip-tests] [--migrations-since <rev>] [--url <endpoint>]
 ```
 
 Default report directory: `<project>/reports/fastapi-prod-ready/` (added to `.gitignore` by `install.py`).
@@ -26,7 +26,7 @@ Default report directory: `<project>/reports/fastapi-prod-ready/` (added to `.gi
 - **Concurrency & Event Loop (`ast_audit.py`):** blocking sync calls inside `async def` (ignoring sync `def` handlers and `asyncio.to_thread`), Read-Modify-Write race suspects (`SELECT -> if -> UPDATE/commit` without `with_for_update()` / atomic `UPDATE ... WHERE` / `IntegrityError`), critical `POST` endpoints lacking idempotency protection, module-level mutable global state.
 - **PostgreSQL & SQLAlchemy 2.0 (`ast_audit.py`):** `async_sessionmaker` missing `expire_on_commit=False`, `relationship()` missing `lazy="raise"` / async-safe loading, `Depends(get_db)` passed to `BackgroundTasks.add_task`, external HTTP calls inside `async with db.begin():`, `create_async_engine` missing `pool_pre_ping=True` / `statement_timeout` / pool sizing, ForeignKey columns without `index=True`.
 - **Alembic & SQL Migrations (`migration_audit.py`):** `op.create_index`/`drop_index` without `postgresql_concurrently=True` (and missing `autocommit_block()`), `op.add_column(..., nullable=False)` without `server_default`, destructive `drop_column`/`drop_table`/`alter_column(type_=...)`, missing `lock_timeout`/`statement_timeout`, empty `downgrade()`, unindexed FKs.
-- **API Security & Ops (`ast_audit.py` + `check_forbidden.py`):** missing `response_model`, unauthenticated or unscoped `/{id}` IDOR routes, `CORSMiddleware` wildcard + credentials, raw `str(e)`/`traceback` returned to clients, outbound HTTP without `timeout`, committed `.env`/keys, hardcoded secrets, `verify=False`, raw SQL interpolation, raw `print()`, PII/token logging, empty `except: pass`, root `Dockerfile`, `/healthz` vs DB-checked `/readyz`.
+- **API Security & Ops (`ast_audit.py` + `check_forbidden.py`):** missing `response_model`, unauthenticated or unscoped `/{id}` IDOR routes, `CORSMiddleware` wildcard + credentials, raw `str(e)`/`traceback` returned to clients, outbound HTTP without `timeout`, `jwt.decode` without signature check or `algorithms=` list, list endpoints whose `limit` / `page_size` has no upper bound, committed `.env`/keys, hardcoded secrets, `verify=False`, raw SQL interpolation, raw `print()`, PII/token logging, empty `except: pass`, root `Dockerfile`, `/healthz` vs DB-checked `/readyz`.
 
 ## Severity rule
 

@@ -8,9 +8,9 @@ import json
 import sys
 from pathlib import Path
 
-from ast_audit import Finding, audit_project
+from ast_audit import Finding, audit_project, collect_accepted
 from check_forbidden import scan_forbidden
-from migration_audit import audit_migrations, render_markdown as render_migration_md
+from migration_audit import UnknownRevisionError, audit_migrations, render_markdown as render_migration_md
 
 
 def detect_stack(root: Path) -> dict[str, object]:
@@ -33,10 +33,12 @@ def detect_stack(root: Path) -> dict[str, object]:
     }
 
 
-def collect_all_findings(root: Path, *, skip_migrations: bool = False) -> tuple[list[Finding], list[Finding], dict[str, int]]:
+def collect_all_findings(
+    root: Path, *, skip_migrations: bool = False, migrations_since: str | None = None
+) -> tuple[list[Finding], list[Finding], dict[str, int]]:
     ast_findings = audit_project(root)
     forbidden_findings, forb_blocking, forb_warnings = scan_forbidden(root)
-    mig_findings: list[Finding] = [] if skip_migrations else audit_migrations(root)
+    mig_findings: list[Finding] = [] if skip_migrations else audit_migrations(root, since=migrations_since)
 
     seen_ids: set[str] = set()
     combined: list[Finding] = []
@@ -63,6 +65,7 @@ def render_backend_report(
     stack: dict[str, object],
     findings: list[Finding],
     gate_notes: list[str] | None = None,
+    accepted: list[dict[str, str]] | None = None,
 ) -> str:
     blocking = [f for f in findings if f.level == "blocking"]
     warnings = [f for f in findings if f.level == "warning"]
@@ -106,6 +109,16 @@ def render_backend_report(
                 lines.append(f"- **Fix:** {item.fix}")
             lines.append("")
 
+    if accepted:
+        lines.append("## ✔️ Accepted on purpose (`# prod-ready:allow`)")
+        lines.append("")
+        lines.append("These lines are excluded from the checks above. Confirm each reason still holds.")
+        lines.append("")
+        for item in accepted:
+            reason = item["reason"] or "**no reason given**: write one after the marker"
+            lines.append(f"- `{item['location']}`: {reason}")
+        lines.append("")
+
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -114,6 +127,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("project", type=Path, help="Path to FastAPI backend project")
     parser.add_argument("--out", type=Path, default=None, help="Output folder (default: <project>/reports/fastapi-prod-ready)")
     parser.add_argument("--skip-migrations", action="store_true", help="Skip Alembic/SQL migration checks")
+    parser.add_argument(
+        "--migrations-since",
+        default=None,
+        help="Only audit Alembic migrations after this revision (e.g. the one live in production)",
+    )
     parser.add_argument("--no-fail", action="store_true", help="Always exit 0 even when blocking issues exist")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Print findings.json to stdout")
     args = parser.parse_args(argv)
@@ -127,10 +145,17 @@ def main(argv: list[str] | None = None) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     stack = detect_stack(root)
-    findings, mig_findings, forbidden_counts = collect_all_findings(root, skip_migrations=args.skip_migrations)
+    try:
+        findings, mig_findings, forbidden_counts = collect_all_findings(
+            root, skip_migrations=args.skip_migrations, migrations_since=args.migrations_since
+        )
+    except UnknownRevisionError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
     verdict = compute_verdict(findings)
+    accepted = collect_accepted(root)
 
-    report_md = render_backend_report(root, stack, findings)
+    report_md = render_backend_report(root, stack, findings, accepted=accepted)
     (out_dir / "BACKEND_REPORT.md").write_text(report_md, encoding="utf-8")
 
     payload = {
@@ -144,6 +169,7 @@ def main(argv: list[str] | None = None) -> int:
             "ok": sum(1 for f in findings if f.level == "ok"),
         },
         "forbidden": forbidden_counts,
+        "accepted": accepted,
         "items": [f.to_dict() for f in findings],
     }
     (out_dir / "findings.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")

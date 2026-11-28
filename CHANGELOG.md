@@ -8,6 +8,11 @@ Versions follow [semantic versioning](https://semver.org). While the version is 
 - Health endpoints behind a router prefix (`/api/v1/healthz`) are recognised again. Generic names (`/status`, `/ping`) only count directly or behind `/api` / `/vN`, so `/orders/{id}/status` is not a health check.
 - `create_async_engine(poolclass=NullPool)` no longer asks for `pool_pre_ping` (no pooled connection to ping).
 - PgBouncer guide: `NullPool`, unique `prepared_statement_name_func`, and `command_timeout` instead of `server_settings` `statement_timeout` (PgBouncer rejects unknown startup parameters).
+- `--migrations-since <revision>` (`backend_report.py`, `verify.py`; `migration_audit.py --since`): audits only migrations after the revision live in production, so applied migrations stop being reported. A unique prefix works; an unknown revision exits 2.
+- `# prod-ready:allow <reason>` lines are listed with their reasons under **Accepted on purpose** in `BACKEND_REPORT.md` and as `accepted` in `findings.json`, instead of disappearing silently.
+- New blocking check: `jwt.decode` (PyJWT / python-jose, including import aliases) with `verify_signature=False`, `verify=False`, no `algorithms=` list, or `none` allowed. No longer mislabelled as a TLS finding.
+- New warning: GET list endpoints whose `limit` / `page_size` / `per_page` has no upper bound (`Query(le=...)`, `conint(le=...)`, `Annotated[..., Le]`, or `min(limit, …)` in the body count as bounded).
+- Prefixed health routes are also exempt from the `response_model` warning.
 
 ## 0.1.1 — 2026-11-28
 

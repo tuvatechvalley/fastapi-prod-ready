@@ -128,10 +128,75 @@ def _is_varchar_widening(type_kw: ast.AST | None, existing: ast.AST | None) -> b
     return new_len == 0 or new_len >= old_len
 
 
-def audit_migrations(root: Path) -> list[Finding]:
+class UnknownRevisionError(ValueError):
+    """`--migrations-since` names a revision that no migration file declares."""
+
+
+def _revision_ids(path: Path) -> tuple[str | None, tuple[str, ...]]:
+    """(revision, down_revisions) declared at module level of an Alembic file."""
+    try:
+        tree = ast.parse("\n".join(read_lines(path)))
+    except SyntaxError:
+        return None, ()
+    rev: str | None = None
+    downs: tuple[str, ...] = ()
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            target, value = stmt.targets[0], stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+            target, value = stmt.target, stmt.value
+        else:
+            continue
+        if not isinstance(target, ast.Name):
+            continue
+        if target.id == "revision":
+            rev = const_str(value)
+        elif target.id == "down_revision":
+            items = value.elts if isinstance(value, (ast.Tuple, ast.List)) else [value]
+            downs = tuple(s for s in (const_str(i) for i in items) if s)
+    return rev, downs
+
+
+def migrations_after(mig_files: list[Path], since: str) -> list[Path]:
+    """Migration files that come after revision `since` (exclusive).
+
+    Already-applied migrations cannot be changed any more, so re-reporting
+    them on every audit is noise. A unique prefix of the revision id works
+    too. Files that declare no revision are kept.
+    """
+    info = {p: _revision_ids(p) for p in mig_files}
+    # A revision whose file was squashed or deleted is still known as a parent.
+    revisions = {rev for rev, _ in info.values() if rev} | {d for _, downs in info.values() for d in downs}
+    if since not in revisions:
+        matches = [r for r in revisions if r.startswith(since)]
+        if len(matches) != 1:
+            raise UnknownRevisionError(
+                f"--migrations-since {since!r} matches {len(matches)} revisions; give the full revision id"
+            )
+        since = matches[0]
+    children: dict[str, list[str]] = {}
+    for rev, downs in info.values():
+        for down in downs:
+            if rev:
+                children.setdefault(down, []).append(rev)
+    newer: set[str] = set()
+    queue = [since]
+    while queue:
+        for child in children.get(queue.pop(), []):
+            if child not in newer:
+                newer.add(child)
+                queue.append(child)
+    return [p for p in mig_files if info[p][0] is None or info[p][0] in newer]
+
+
+def audit_migrations(root: Path, *, since: str | None = None) -> list[Finding]:
     root = root.resolve()
     mig_files, env_py = _find_migration_py_files(root)
     sql_files = _find_sql_files(root)
+    if since:
+        # Plain .sql files carry no revision order, so they are skipped too.
+        mig_files = migrations_after(mig_files, since)
+        sql_files = []
 
     env_has_lock, env_has_stmt = _env_sets_timeouts(env_py)
 
@@ -299,7 +364,18 @@ def audit_migrations(root: Path) -> list[Finding]:
 
     findings: list[Finding] = []
 
-    if not mig_files and not sql_files:
+    if since and not mig_files:
+        findings.append(
+            Finding(
+                id="no-new-migrations",
+                section="Migrations & Zero-Downtime",
+                level="ok",
+                title="No migrations newer than the given revision",
+                detail=f"Only migrations after `{since}` were audited (`--migrations-since`), and there are none.",
+                fix="",
+            )
+        )
+    elif not mig_files and not sql_files:
         findings.append(
             Finding(
                 id="no-migrations-found",
@@ -507,13 +583,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, default=None, help="Output directory for MIGRATION_REPORT.md and migration_findings.json")
     parser.add_argument("--no-fail", action="store_true", help="Exit 0 even when blocking findings exist")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Print findings JSON to stdout")
+    parser.add_argument(
+        "--since",
+        "--migrations-since",
+        dest="since",
+        default=None,
+        help="Only audit Alembic migrations after this revision (e.g. the one live in production); skips .sql files",
+    )
     args = parser.parse_args(argv)
 
     if not args.project.exists():
         print(f"Error: project path does not exist: {args.project}", file=sys.stderr)
         return 2
 
-    findings = audit_migrations(args.project)
+    try:
+        findings = audit_migrations(args.project, since=args.since)
+    except UnknownRevisionError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
     blocking = sum(1 for f in findings if f.level == "blocking")
     warnings = sum(1 for f in findings if f.level == "warning")
     verdict = "NOT READY" if blocking else ("ALMOST READY" if warnings else "READY")

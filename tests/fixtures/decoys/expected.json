@@ -105,6 +105,42 @@
     {
       "title": "Separate /healthz (liveness) and /readyz (DB readiness) endpoints",
       "level": "ok"
+    },
+    {
+      "title": "List endpoint page size has no upper bound",
+      "level": "warning",
+      "detail_contains": "/items: limit",
+      "detail_not_contains": "/orders"
+    },
+    {
+      "title": "List endpoint page size has no upper bound",
+      "level": "warning",
+      "detail_contains": "/items: limit",
+      "detail_not_contains": "/invoices"
+    },
+    {
+      "title": "List endpoint page size has no upper bound",
+      "level": "warning",
+      "detail_contains": "/items: limit",
+      "detail_not_contains": "/events"
+    },
+    {
+      "title": "JWT decoded without signature or algorithm check",
+      "level": "blocking",
+      "detail_contains": "security.py:14 (jwt.decode: verify_signature=False)",
+      "detail_not_contains": "security.py:19"
+    },
+    {
+      "title": "JWT decoded without signature or algorithm check",
+      "level": "blocking",
+      "detail_contains": "security.py:14 (jwt.decode: verify_signature=False)",
+      "detail_not_contains": "security.py:24"
+    },
+    {
+      "title": "JWT decoded without signature or algorithm check",
+      "level": "blocking",
+      "detail_contains": "security.py:35 (jose_jwt.decode: no algorithms= list)",
+      "detail_not_contains": "security.py:29"
     }
   ],
   "must_not": [
@@ -119,10 +155,16 @@
     },
     {
       "title": "create_async_engine missing explicit pool_size / max_overflow"
+    },
+    {
+      "title": "TLS certificate verification disabled (verify=False)"
     }
   ],
   "forbidden": {
-    "blocking": 0,
+    "blocking": 2,
     "warnings": 0
-  }
+  },
+  "accepted_contains": [
+    "security.py:29: issuer is read only to pick the verification key"
+  ]
 }
