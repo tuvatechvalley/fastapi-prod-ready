@@ -159,6 +159,30 @@
       "level": "blocking",
       "detail_contains": "leaky_health",
       "detail_not_contains": "tutar_guncelle"
+    },
+    {
+      "title": "Hardcoded secret or database credential in source code",
+      "level": "blocking",
+      "detail_contains": "signing_secret",
+      "detail_not_contains": "webhook_secret"
+    },
+    {
+      "title": "Hardcoded secret or database credential in source code",
+      "level": "blocking",
+      "detail_contains": "signing_secret",
+      "detail_not_contains": "jwt_secret"
+    },
+    {
+      "title": "Placeholder secret default with no startup check",
+      "level": "warning",
+      "detail_contains": "webhook_secret",
+      "detail_not_contains": "jwt_secret"
+    },
+    {
+      "title": "Placeholder secret default with no startup check",
+      "level": "warning",
+      "detail_contains": "webhook_secret",
+      "detail_not_contains": "secret_key"
     }
   ],
   "must_not": [
@@ -169,18 +193,18 @@
       "title": "Missing /healthz and /readyz health endpoints"
     },
     {
-      "title": "create_async_engine missing pool_pre_ping or statement_timeout"
+      "title": "Database engine missing pool_pre_ping or statement_timeout"
     },
     {
-      "title": "create_async_engine missing explicit pool_size / max_overflow"
+      "title": "Database engine missing explicit pool_size / max_overflow"
     },
     {
       "title": "TLS certificate verification disabled (verify=False)"
     }
   ],
   "forbidden": {
-    "blocking": 3,
-    "warnings": 0
+    "blocking": 4,
+    "warnings": 1
   },
   "accepted_contains": [
     "security.py:29: issuer is read only to pick the verification key"

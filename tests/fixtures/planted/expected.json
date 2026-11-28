@@ -10,7 +10,7 @@
       "detail_contains": "app/main.py"
     },
     {
-      "title": "create_async_engine missing pool_pre_ping or statement_timeout",
+      "title": "Database engine missing pool_pre_ping or statement_timeout",
       "level": "warning",
       "detail_contains": "pool_pre_ping=True"
     },

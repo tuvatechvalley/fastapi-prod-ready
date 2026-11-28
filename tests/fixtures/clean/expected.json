@@ -27,7 +27,7 @@
     {"title": "SQLAlchemy relationship missing lazy=\"raise\" or eager strategy"},
     {"title": "Request DB session passed to BackgroundTasks"},
     {"title": "External HTTP call inside open DB transaction"},
-    {"title": "create_async_engine missing pool_pre_ping or statement_timeout"},
+    {"title": "Database engine missing pool_pre_ping or statement_timeout"},
     {"title": "ForeignKey column without index=True"},
     {"title": "Endpoint missing response_model"},
     {"title": "Unauthenticated /{id} endpoint (IDOR risk)"},

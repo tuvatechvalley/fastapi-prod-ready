@@ -60,14 +60,21 @@
       "level": "warning"
     },
     {
-      "title": "Alembic op.drop_constraint(None, ...) fails on PostgreSQL",
-      "level": "blocking",
-      "detail_contains": "0002_real_world.py"
-    },
-    {
       "title": "op.create_foreign_key() locks both tables on PostgreSQL",
       "level": "warning",
       "detail_contains": "0002_real_world.py"
+    },
+    {
+      "title": "Alembic op.drop_constraint(None, ...) fails on PostgreSQL",
+      "level": "blocking",
+      "detail_contains": "0004_drop_in_upgrade.py",
+      "detail_not_contains": "0002_real_world.py"
+    },
+    {
+      "title": "Alembic op.drop_constraint(None, ...) fails on PostgreSQL",
+      "level": "warning",
+      "detail_contains": "0002_real_world.py",
+      "detail_not_contains": "0004_drop_in_upgrade.py"
     }
   ],
   "must_not": [
@@ -75,10 +82,10 @@
       "title": "/{id} endpoint missing ownership filter (IDOR check)"
     },
     {
-      "title": "create_async_engine missing pool_pre_ping or statement_timeout"
+      "title": "Database engine missing pool_pre_ping or statement_timeout"
     },
     {
-      "title": "create_async_engine missing explicit pool_size / max_overflow"
+      "title": "Database engine missing explicit pool_size / max_overflow"
     },
     {
       "title": "Raw print() calls in application code"

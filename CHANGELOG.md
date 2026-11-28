@@ -2,6 +2,15 @@
 
 Versions follow [semantic versioning](https://semver.org). While the version is `0.x`, check titles and severities may evolve based on real-world backend feedback.
 
+## 0.2.1 — 2026-11-28
+
+False alarms 0.2.0 introduced on real backends (6 new blockers, 3 of them wrong or over-graded).
+
+- Settings secrets: a placeholder default (`dev-secret-degistir`, `change-me-in-production`, …) is no longer a blocking "hardcoded secret". If the project rejects that literal at startup (`== "..."` or `.startswith("...")`), it is not reported; otherwise it is a new warning, "Placeholder secret default with no startup check". Real-looking secret literals stay blocking.
+- `op.drop_constraint(None, ...)` blocks only in `upgrade()`; in `downgrade()` it breaks only a rollback and is a warning, like an empty `downgrade()`.
+- Engine findings are titled "Database engine missing …" and name the function (`create_engine` / `create_async_engine`), since they cover sync engines too.
+- Tests: secret-grading decoys, an `upgrade()` `drop_constraint(None)` case; 130 checks.
+
 ## 0.2.0 — 2026-11-28
 
 Major accuracy, resilience, and starter-template release incorporating real-world audits across production FastAPI + PostgreSQL backends (including 104-migration / 45+ endpoint apps).

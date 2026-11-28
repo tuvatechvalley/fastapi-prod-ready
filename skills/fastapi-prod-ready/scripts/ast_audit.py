@@ -1424,9 +1424,9 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
 
                     if crit_missing:
                         all_missing = crit_missing + pool_missing
-                        engine_missing_critical.append(f"{rel}:{node.lineno} (missing {', '.join(all_missing)})")
+                        engine_missing_critical.append(f"{rel}:{node.lineno} ({base_fname}: missing {', '.join(all_missing)})")
                     elif pool_missing:
-                        engine_missing_pool.append(f"{rel}:{node.lineno} (missing {', '.join(pool_missing)})")
+                        engine_missing_pool.append(f"{rel}:{node.lineno} ({base_fname}: missing {', '.join(pool_missing)})")
 
                 if base_fname == "add_middleware" and node.args and dotted_name(node.args[0]).endswith("CORSMiddleware"):
                     if not is_line_allowed(lines, node.lineno):
@@ -1867,7 +1867,7 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
                 id="async-engine-pool-config",
                 section="PostgreSQL & SQLAlchemy 2.0",
                 level="warning",
-                title="create_async_engine missing pool_pre_ping or statement_timeout",
+                title="Database engine missing pool_pre_ping or statement_timeout",
                 detail=f"Database engine lacks production resilience settings: {', '.join(engine_missing_critical)}.",
                 fix="Set `pool_pre_ping=True`, explicit `pool_size` / `max_overflow`, and `connect_args={\"server_settings\": {\"statement_timeout\": \"30000\"}}` (or `command_timeout`).",
                 locations=engine_missing_critical,
@@ -1879,7 +1879,7 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
                 id="async-engine-pool-sizing",
                 section="PostgreSQL & SQLAlchemy 2.0",
                 level="warning",
-                title="create_async_engine missing explicit pool_size / max_overflow",
+                title="Database engine missing explicit pool_size / max_overflow",
                 detail=f"Default pool sizing may not match worker count and PostgreSQL `max_connections`: {', '.join(engine_missing_pool)}.",
                 fix="Set explicit `pool_size` and `max_overflow` sized to `(workers * (pool_size + max_overflow)) < max_connections`.",
                 locations=engine_missing_pool,

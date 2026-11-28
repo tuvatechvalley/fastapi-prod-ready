@@ -57,6 +57,43 @@ PLACEHOLDER_SECRETS = {
 }
 
 
+# Defaults that announce themselves as "replace me" (`dev-secret-degistir`,
+# `change-me-in-production`). They are not leaked keys; the risk is that
+# production starts with them when the environment variable is missing.
+PLACEHOLDER_SECRET_HINT_RE = re.compile(
+    r"change|chang[e-]?me|degistir|değiştir|replace|placeholder|example|dummy|insecure|"
+    r"not[-_ ]?secret|your[-_ ]|todo|xxx|^dev\b|[-_]dev\b|\bdev[-_]|\blocal[-_]",
+    re.IGNORECASE,
+)
+
+
+def _collect_secret_guards(py_files: list[Path]) -> set[str]:
+    """String literals the project compares secrets against at startup.
+
+    `if secret == "change-me-in-production"` or `deger.startswith("degistir-beni")`
+    means the app refuses to run with the placeholder, so the default is safe.
+    """
+    guards: set[str] = set()
+    for path in py_files:
+        try:
+            tree = ast.parse("\n".join(read_lines(path)))
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            candidates: list[ast.AST] = []
+            if isinstance(node, ast.Compare):
+                candidates = [node.left, *node.comparators]
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "startswith":
+                candidates = list(node.args)
+            for cand in candidates:
+                items = cand.elts if isinstance(cand, (ast.Tuple, ast.List, ast.Set)) else [cand]
+                for item in items:
+                    text = const_str(item)
+                    if text and len(text) >= 6:
+                        guards.add(text)
+    return guards
+
+
 def _git(root: Path, *args: str) -> subprocess.CompletedProcess[str] | None:
     try:
         return subprocess.run(
@@ -171,6 +208,7 @@ def scan_forbidden(root: Path) -> tuple[list[Finding], int, int]:
     env_files: list[str] = []
     unignored_env_files: list[str] = []
     hardcoded_secrets: list[str] = []
+    placeholder_secrets: list[str] = []
     tls_disabled: list[str] = []
     jwt_unverified: list[str] = []
     sql_injection: list[str] = []
@@ -198,7 +236,9 @@ def scan_forbidden(root: Path) -> tuple[list[Finding], int, int]:
             elif state in ("untracked", "no-git"):
                 unignored_env_files.append(f"{rel_posix(path, root)} ({state})")
 
-    for path in iter_python_files(root):
+    py_files = iter_python_files(root)
+    secret_guards = _collect_secret_guards(py_files)
+    for path in py_files:
         lines = read_lines(path)
         src = "\n".join(lines)
         rel = rel_posix(path, root)
@@ -233,7 +273,11 @@ def scan_forbidden(root: Path) -> tuple[list[Finding], int, int]:
                         for t in assign_targets:
                             tname = dotted_name(t)
                             if tname and SENSITIVE_VAR_RE.search(tname) and not val.startswith(("${", "env:", "os.")):
-                                hardcoded_secrets.append(f"{rel}:{node.lineno} (hardcoded {tname})")
+                                if PLACEHOLDER_SECRET_HINT_RE.search(val):
+                                    if not any(val == g or val.startswith(g) for g in secret_guards):
+                                        placeholder_secrets.append(f"{rel}:{node.lineno} ({tname})")
+                                else:
+                                    hardcoded_secrets.append(f"{rel}:{node.lineno} (hardcoded {tname})")
                                 break
 
             elif isinstance(node, ast.Call) and not is_line_allowed(lines, node.lineno):
@@ -283,6 +327,7 @@ def scan_forbidden(root: Path) -> tuple[list[Finding], int, int]:
     env_files = _dedup(env_files)
     unignored_env_files = _dedup(unignored_env_files)
     hardcoded_secrets = _dedup(hardcoded_secrets)
+    placeholder_secrets = _dedup(placeholder_secrets)
     tls_disabled = _dedup(tls_disabled)
     jwt_unverified = _dedup(jwt_unverified)
     sql_injection = _dedup(sql_injection)
@@ -325,6 +370,18 @@ def scan_forbidden(root: Path) -> tuple[list[Finding], int, int]:
                 detail=f"Found secret literal(s) in code (values redacted): {', '.join(hardcoded_secrets)}.",
                 fix="Load all secrets and database URLs from environment variables via `pydantic-settings` (never hardcode literals).",
                 locations=hardcoded_secrets,
+            )
+        )
+    if placeholder_secrets:
+        findings.append(
+            Finding(
+                id="placeholder-secret-default",
+                section="API Security & Ops",
+                level="warning",
+                title="Placeholder secret default with no startup check",
+                detail=f"If the environment variable is missing in production, the app starts with this public placeholder and anyone can forge tokens or signatures: {', '.join(placeholder_secrets)}.",
+                fix="Remove the default so pydantic-settings refuses to start without it (`jwt_secret: str`), or reject the placeholder at startup (e.g. `if settings.jwt_secret.startswith(\"change-me\"): raise RuntimeError(...)`).",
+                locations=placeholder_secrets,
             )
         )
     if tls_disabled:
@@ -401,7 +458,7 @@ def scan_forbidden(root: Path) -> tuple[list[Finding], int, int]:
         )
 
     blocking_count = len(env_files) + len(hardcoded_secrets) + len(tls_disabled) + len(jwt_unverified) + len(sql_injection)
-    warning_count = len(raw_prints) + len(sensitive_logs) + len(empty_excepts) + len(unignored_env_files)
+    warning_count = len(raw_prints) + len(sensitive_logs) + len(empty_excepts) + len(unignored_env_files) + len(placeholder_secrets)
     return findings, blocking_count, warning_count
 
 
