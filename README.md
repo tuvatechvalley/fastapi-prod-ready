@@ -158,15 +158,56 @@ python skills/fastapi-prod-ready/scripts/verify.py path/to/backend
 
 ### 3. In Your Project's CI (GitHub Actions — Zero `pip install`)
 
-After running `install.py .` (which copies the zero-dependency scripts into `tools/fastapi_prod_ready/`), add a 4-line step to your backend's `.github/workflows/ci.yml` to block PRs on real regressions:
+Use the reusable GitHub Action with SARIF upload to surface findings directly in GitHub Code Scanning and pull requests:
+
+```yaml
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  fastapi-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: audit
+        uses: tuvatechvalley/fastapi-prod-ready@v0.3.0
+        with:
+          project-path: "."
+          migrations-since: "<live_prod_revision>"
+          sarif: "true"
+          fail-on-blocking: "true"
+      - if: always() && steps.audit.outputs.sarif-file != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: ${{ steps.audit.outputs.sarif-file }}
+```
+
+Or, after running `install.py .` (which copies the zero-dependency scripts into `tools/fastapi_prod_ready/`), run the CLI directly (pass `--sarif` to write `results.sarif`, or `--format sarif` for SARIF JSON on stdout):
 
 ```yaml
 - uses: actions/setup-python@v5
   with:
     python-version: "3.12"
 - name: FastAPI production-readiness audit
-  run: python tools/fastapi_prod_ready/backend_report.py . --migrations-since <live_prod_revision>
+  run: python tools/fastapi_prod_ready/backend_report.py . --migrations-since <live_prod_revision> --sarif
 ```
+
+#### Project Configuration (`.fastapi-prod-ready.toml` & `--fail-on`)
+
+Configure rule/path suppressions and default thresholds in `.fastapi-prod-ready.toml` (or `[tool.fastapi-prod-ready]` in `pyproject.toml`):
+
+```toml
+ignore = ["missing-lifespan-dispose"]
+ignore_paths = ["scripts/*", "legacy/**"]
+fail_on = "warning"          # "blocking" (default) or "warning"
+migrations_since = "0004_init"
+
+[per_file_ignores]
+"app/seed.py" = ["raw-print-calls"]
+```
+
+Override from CLI at any time with `--config path/to/config.toml` or `--fail-on warning`.
 
 ---
 

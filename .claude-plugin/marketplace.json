@@ -12,7 +12,7 @@
       "name": "fastapi-prod-ready",
       "source": "./",
       "description": "Pre-production audit and hardening toolkit for FastAPI + PostgreSQL + SQLAlchemy 2.0 (async) + Alembic backends: /fastapi-prod-ready hardens existing backends or scaffolds a production starter; /backend-review runs a read-only AST + manual audit; /concurrency-check proves multi-user concurrency safety via AST and live parallel request probes; /migration-review catches PostgreSQL lock and data-loss risks in Alembic/SQL migrations.",
-      "version": "0.2.1",
+      "version": "0.3.0",
       "author": {
         "name": "Tuva Tech Valley"
       },

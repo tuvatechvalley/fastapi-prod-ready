@@ -11,7 +11,9 @@ from pathlib import Path
 
 from ast_audit import Finding, audit_project, collect_accepted
 from check_forbidden import scan_forbidden
+from config_loader import ConfigError, apply_config_filters, load_config, should_fail
 from migration_audit import UnknownRevisionError, audit_migrations, render_markdown as render_migration_md
+from sarif_export import findings_to_sarif, write_sarif_report
 
 
 def detect_stack(root: Path) -> dict[str, object]:
@@ -135,6 +137,27 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--no-fail", action="store_true", help="Always exit 0 even when blocking issues exist")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Print findings.json to stdout")
+    parser.add_argument("--sarif", action="store_true", help="Write SARIF v2.1.0 report (results.sarif) into --out directory")
+    parser.add_argument(
+        "--format",
+        choices=("text", "json", "sarif"),
+        default=None,
+        dest="output_format",
+        help="Stdout output format (text, json, or sarif)",
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Path to .fastapi-prod-ready.toml or pyproject.toml",
+    )
+    parser.add_argument(
+        "--fail-on",
+        choices=("blocking", "warning"),
+        default=None,
+        dest="fail_on",
+        help="Minimum severity level that causes a non-zero exit code (default: blocking)",
+    )
     args = parser.parse_args(argv)
 
     root = args.project.resolve()
@@ -142,19 +165,32 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: project path does not exist: {root}", file=sys.stderr)
         return 2
 
+    try:
+        cfg = load_config(root, args.config)
+    except ConfigError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    effective_skip_migrations = args.skip_migrations or cfg.skip_migrations
+    effective_migrations_since = args.migrations_since or cfg.migrations_since
+    effective_fail_on = args.fail_on or cfg.fail_on
+
     out_dir = args.out.resolve() if args.out is not None else (root / "reports" / "fastapi-prod-ready")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     stack = detect_stack(root)
     try:
         findings, mig_findings, forbidden_counts = collect_all_findings(
-            root, skip_migrations=args.skip_migrations, migrations_since=args.migrations_since
+            root,
+            skip_migrations=effective_skip_migrations,
+            migrations_since=effective_migrations_since,
         )
     except UnknownRevisionError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
+    findings, config_accepted = apply_config_filters(findings, cfg)
     verdict = compute_verdict(findings)
-    accepted = collect_accepted(root)
+    accepted = collect_accepted(root) + config_accepted
 
     report_md = render_backend_report(root, stack, findings, accepted=accepted)
     (out_dir / "BACKEND_REPORT.md").write_text(report_md, encoding="utf-8")
@@ -162,6 +198,7 @@ def main(argv: list[str] | None = None) -> int:
     payload = {
         "project": root.name,
         "verdict": verdict,
+        "fail_on": effective_fail_on,
         "stack": stack,
         "counts": {
             "blocking": sum(1 for f in findings if f.level == "blocking"),
@@ -175,14 +212,24 @@ def main(argv: list[str] | None = None) -> int:
     }
     (out_dir / "findings.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
-    if not args.skip_migrations:
+    if not effective_skip_migrations:
         (out_dir / "MIGRATION_REPORT.md").write_text(render_migration_md(root, mig_findings), encoding="utf-8")
 
-    if args.as_json:
+    sarif_path: Path | None = None
+    if args.sarif:
+        sarif_path = write_sarif_report(findings, out_dir / "results.sarif")
+
+    output_format = args.output_format or ("json" if args.as_json else "text")
+    if output_format == "sarif":
+        print(json.dumps(findings_to_sarif(findings), indent=2, ensure_ascii=False))
+    elif output_format == "json":
         print(json.dumps(payload, indent=2))
     else:
         badge = {"NOT READY": "❌ NOT READY", "ALMOST READY": "⚠️ ALMOST READY", "READY": "✅ READY"}[verdict]
-        print(f"{badge} — wrote {out_dir / 'BACKEND_REPORT.md'} and {out_dir / 'findings.json'}")
+        written = f"{out_dir / 'BACKEND_REPORT.md'} and {out_dir / 'findings.json'}"
+        if sarif_path is not None:
+            written += f" and {sarif_path}"
+        print(f"{badge} — wrote {written}")
         print(
             f"Counts: {payload['counts']['blocking']} blocking, "
             f"{payload['counts']['warning']} warning, "
@@ -190,7 +237,7 @@ def main(argv: list[str] | None = None) -> int:
             f"{payload['counts']['ok']} ok"
         )
 
-    if payload["counts"]["blocking"] > 0 and not args.no_fail:
+    if should_fail(payload["counts"], effective_fail_on, no_fail=args.no_fail):
         return 1
     return 0
 

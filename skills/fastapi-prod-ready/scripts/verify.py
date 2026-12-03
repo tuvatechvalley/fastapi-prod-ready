@@ -12,7 +12,9 @@ from pathlib import Path
 
 from ast_audit import collect_accepted
 from backend_report import collect_all_findings, compute_verdict, detect_stack, render_backend_report
+from config_loader import ConfigError, apply_config_filters, load_config, should_fail
 from migration_audit import UnknownRevisionError, render_markdown as render_migration_md
+from sarif_export import write_sarif_report
 
 
 def _run_optional_tool(cmd: list[str], cwd: Path, label: str) -> tuple[bool | None, str]:
@@ -36,6 +38,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--url", type=str, default=None, help="Optional running endpoint URL for live concurrency probe")
     parser.add_argument("--allow-remote", action="store_true", help="Let the live probe hit a non-local --url (staging you own, never production)")
     parser.add_argument("--out", type=Path, default=None, help="Output report directory")
+    parser.add_argument("--sarif", action="store_true", help="Write SARIF v2.1.0 report (results.sarif) into --out directory")
+    parser.add_argument("--config", type=Path, default=None, help="Path to .fastapi-prod-ready.toml or pyproject.toml")
+    parser.add_argument(
+        "--fail-on",
+        choices=("blocking", "warning"),
+        default=None,
+        dest="fail_on",
+        help="Minimum severity level that causes a non-zero exit code (default: blocking)",
+    )
     parser.add_argument("--no-fail", action="store_true", help="Always exit 0")
     args = parser.parse_args(argv)
 
@@ -43,6 +54,16 @@ def main(argv: list[str] | None = None) -> int:
     if not root.exists():
         print(f"Error: project path does not exist: {root}", file=sys.stderr)
         return 2
+
+    try:
+        cfg = load_config(root, args.config)
+    except ConfigError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    effective_skip_migrations = args.skip_migrations or cfg.skip_migrations
+    effective_migrations_since = args.migrations_since or cfg.migrations_since
+    effective_fail_on = args.fail_on or cfg.fail_on
 
     out_dir = args.out.resolve() if args.out is not None else (root / "reports" / "fastapi-prod-ready")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -68,13 +89,16 @@ def main(argv: list[str] | None = None) -> int:
     stack = detect_stack(root)
     try:
         findings, mig_findings, forbidden_counts = collect_all_findings(
-            root, skip_migrations=args.skip_migrations, migrations_since=args.migrations_since
+            root,
+            skip_migrations=effective_skip_migrations,
+            migrations_since=effective_migrations_since,
         )
     except UnknownRevisionError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
+    findings, config_accepted = apply_config_filters(findings, cfg)
     verdict = compute_verdict(findings)
-    accepted = collect_accepted(root)
+    accepted = collect_accepted(root) + config_accepted
 
     report_md = render_backend_report(root, stack, findings, gate_notes=gate_notes, accepted=accepted)
     (out_dir / "BACKEND_REPORT.md").write_text(report_md, encoding="utf-8")
@@ -82,6 +106,7 @@ def main(argv: list[str] | None = None) -> int:
     payload = {
         "project": root.name,
         "verdict": verdict,
+        "fail_on": effective_fail_on,
         "stack": stack,
         "gates": gate_notes,
         "counts": {
@@ -96,8 +121,12 @@ def main(argv: list[str] | None = None) -> int:
     }
     (out_dir / "findings.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
-    if not args.skip_migrations:
+    if not effective_skip_migrations:
         (out_dir / "MIGRATION_REPORT.md").write_text(render_migration_md(root, mig_findings), encoding="utf-8")
+
+    sarif_path: Path | None = None
+    if args.sarif:
+        sarif_path = write_sarif_report(findings, out_dir / "results.sarif")
 
     if args.url:
         probe_script = Path(__file__).resolve().parent / "concurrency_probe.py"
@@ -122,8 +151,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"• {note}")
     badge = {"NOT READY": "❌ NOT READY", "ALMOST READY": "⚠️ ALMOST READY", "READY": "✅ READY"}[verdict]
     print(f"{badge} — report: {out_dir / 'BACKEND_REPORT.md'}")
+    if sarif_path is not None:
+        print(f"SARIF report: {sarif_path}")
 
-    if (payload["counts"]["blocking"] > 0 or gate_failed) and not args.no_fail:
+    if not args.no_fail and (should_fail(payload["counts"], effective_fail_on) or gate_failed):
         return 1
     return 0
 

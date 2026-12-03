@@ -2,6 +2,18 @@
 
 Versions follow [semantic versioning](https://semver.org). While the version is `0.x`, check titles and severities may evolve based on real-world backend feedback.
 
+## [0.3.0] - 2026-12-03
+
+### Added
+- **SARIF v2.1.0 export (`sarif_export.py`):** `--sarif` (`results.sarif`) and `--format sarif` stdout support in `backend_report.py` and `verify.py` for GitHub Code Scanning integration.
+- **Reusable Composite GitHub Action (`action.yml`):** Zero-dependency CI gate with `verdict`, `blocking-count`, `warning-count`, `sarif-file`, `report-file`, and `findings-file` outputs.
+- **Project configuration (`config_loader.py`):** Stdlib `tomllib` loader for `.fastapi-prod-ready.toml` and `pyproject.toml` `[tool.fastapi-prod-ready]` (`ignore`, `ignore_paths`, `per_file_ignores`, `skip_migrations`, `migrations_since`, `fail_on`) plus `--config` and `--fail-on {blocking,warning}` CLI flags.
+- **New AST checks (`extra_rules.py`):** `httpx-client-per-request` and `in-memory-rate-limiter` (`warning` level, `# prod-ready:allow` supported).
+
+### Fixed
+- Nested parentheses in finding locations (e.g. `app/main.py:40 (file.read() in upload)`) now preserve file URI and `startLine` in SARIF output.
+- GitHub Action `fail_on` threshold now honors `.fastapi-prod-ready.toml` when workflow `fail-on` input is omitted.
+
 ## 0.2.1 — 2026-11-28
 
 False alarms 0.2.0 introduced on real backends (6 new blockers, 3 of them wrong or over-graded).

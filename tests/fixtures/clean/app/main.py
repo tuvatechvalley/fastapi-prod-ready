@@ -103,8 +103,12 @@ async def get_current_user():
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    yield
-    await engine.dispose()
+    _app.state.http = httpx.AsyncClient(timeout=5.0)
+    try:
+        yield
+    finally:
+        await _app.state.http.aclose()
+        await engine.dispose()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -156,8 +160,7 @@ async def create_order(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> Order:
-    async with httpx.AsyncClient(timeout=5.0) as client:
-        await client.get("https://rates.example.com/quote")
+    await app.state.http.get("https://rates.example.com/quote")
 
     order = Order(owner_id=current_user.id, idempotency_key=idempotency_key)
     db.add(order)
