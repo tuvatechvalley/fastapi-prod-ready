@@ -28,6 +28,7 @@ FIXTURES_DIR = ROOT / "tests" / "fixtures"
 sys.path.insert(0, str(SCRIPTS))
 import ast_audit  # noqa: E402
 import concurrency_probe  # noqa: E402
+import sarif_export  # noqa: E402
 
 
 def check_migrations_since() -> list[str]:
@@ -342,6 +343,9 @@ def check_install_and_starter() -> list[str]:
             "Dockerfile",
             "AGENTS.md",
             "CLAUDE.md",
+            "tools/fastapi_prod_ready/config_loader.py",
+            "tools/fastapi_prod_ready/extra_rules.py",
+            "tools/fastapi_prod_ready/sarif_export.py",
             "tools/fastapi_prod_ready/backend_report.py",
             "tools/fastapi_prod_ready/concurrency_probe.py",
         ):
@@ -516,6 +520,311 @@ def check_probe_guard() -> list[str]:
     return problems
 
 
+def check_sarif() -> list[str]:
+    """SARIF v2.1.0 export, CLI flags (--sarif / --format sarif), edge cases, and action.yml."""
+    problems: list[str] = []
+    planted = FIXTURES_DIR / "planted"
+
+    with tempfile.TemporaryDirectory(prefix="fpr_sarif_") as tmp:
+        project = Path(tmp) / "project"
+        shutil.copytree(planted, project, ignore=shutil.ignore_patterns("expected.json"))
+
+        out_dir = Path(tmp) / "out_file"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPTS / "backend_report.py"),
+                str(project),
+                "--out",
+                str(out_dir),
+                "--sarif",
+                "--no-fail",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if proc.returncode != 0:
+            problems.append(f"backend_report.py --sarif --no-fail exited {proc.returncode}: {proc.stderr}")
+        sarif_path = out_dir / "results.sarif"
+        if not sarif_path.is_file():
+            problems.append("backend_report.py --sarif did not write results.sarif")
+        else:
+            doc = json.loads(sarif_path.read_text(encoding="utf-8"))
+            if doc.get("version") != "2.1.0":
+                problems.append(f"SARIF version is {doc.get('version')!r}, expected '2.1.0'")
+            if doc.get("$schema") != sarif_export.SARIF_SCHEMA:
+                problems.append(f"SARIF $schema mismatch: {doc.get('$schema')!r}")
+            runs = doc.get("runs") or []
+            if not runs:
+                problems.append("SARIF runs list is empty")
+            else:
+                rules = runs[0].get("tool", {}).get("driver", {}).get("rules", [])
+                results = runs[0].get("results", [])
+                if not rules:
+                    problems.append("SARIF driver.rules is empty on planted fixture")
+                if not results:
+                    problems.append("SARIF results is empty on planted fixture")
+                if any(r.get("level") == "ok" for r in results):
+                    problems.append("SARIF results should not include 'ok' level items")
+
+        out_dir_stdout = Path(tmp) / "out_stdout"
+        sproc = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPTS / "backend_report.py"),
+                str(project),
+                "--out",
+                str(out_dir_stdout),
+                "--format",
+                "sarif",
+                "--no-fail",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if sproc.returncode != 0:
+            problems.append(f"backend_report.py --format sarif --no-fail exited {sproc.returncode}: {sproc.stderr}")
+        else:
+            try:
+                stdout_doc = json.loads(sproc.stdout)
+                if stdout_doc.get("version") != "2.1.0" or not stdout_doc.get("runs"):
+                    problems.append("backend_report.py --format sarif stdout is missing SARIF 2.1.0 fields")
+            except json.JSONDecodeError as exc:
+                problems.append(f"backend_report.py --format sarif stdout is not valid JSON: {exc}")
+
+    loc1 = sarif_export._parse_location("app\\main.py:20")
+    if (
+        loc1.get("physicalLocation", {}).get("artifactLocation", {}).get("uri") != "app/main.py"
+        or loc1.get("physicalLocation", {}).get("region", {}).get("startLine") != 20
+    ):
+        problems.append(f"Windows path SARIF location failed: {loc1}")
+
+    loc2 = sarif_export._parse_location("app/main.py:31 (User.invoices)")
+    if (
+        loc2.get("physicalLocation", {}).get("artifactLocation", {}).get("uri") != "app/main.py"
+        or loc2.get("physicalLocation", {}).get("region", {}).get("startLine") != 31
+        or (loc2.get("logicalLocations") or [{}])[0].get("name") != "User.invoices"
+    ):
+        problems.append(f"Symbol SARIF location failed: {loc2}")
+
+    loc_nested = sarif_export._parse_location("app/main.py:40 (file.read() in upload)")
+    if (
+        loc_nested.get("physicalLocation", {}).get("artifactLocation", {}).get("uri") != "app/main.py"
+        or loc_nested.get("physicalLocation", {}).get("region", {}).get("startLine") != 40
+        or (loc_nested.get("logicalLocations") or [{}])[0].get("name") != "file.read() in upload"
+    ):
+        problems.append(f"Nested-parenthesis SARIF location failed: {loc_nested}")
+
+    loc3 = sarif_export._parse_location("http://127.0.0.1:8000/items")
+    if (loc3.get("logicalLocations") or [{}])[0].get("kind") != "endpoint":
+        problems.append(f"URL SARIF location failed: {loc3}")
+
+    empty_sarif = sarif_export.findings_to_sarif(
+        [
+            ast_audit.Finding(id="ok-rule", section="Test", level="ok", title="OK", detail="ok", fix="", locations=[]),
+            ast_audit.Finding(id="warn-rule", section="Test", level="warning", title="Warn", detail="w", fix="f", locations=[]),
+        ]
+    )
+    empty_results = empty_sarif["runs"][0]["results"]
+    if len(empty_results) != 1 or empty_results[0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] != ".":
+        problems.append(f"Empty-location / ok-filter SARIF behavior failed: {empty_results}")
+
+    action_yml = ROOT / "action.yml"
+    if not action_yml.is_file():
+        problems.append("missing root action.yml")
+    else:
+        atext = action_yml.read_text(encoding="utf-8")
+        for token in ("name:", "inputs:", "outputs:", "runs:", 'using: "composite"'):
+            if token not in atext:
+                problems.append(f"action.yml missing {token}")
+
+    return problems
+
+
+def check_config() -> list[str]:
+    """Config loading (.fastapi-prod-ready.toml / pyproject.toml), suppression, --fail-on, and ConfigError."""
+    problems: list[str] = []
+    planted = FIXTURES_DIR / "planted"
+    clean = FIXTURES_DIR / "clean"
+
+    def run_br(project: Path, out_dir: Path, *extra: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPTS / "backend_report.py"),
+                str(project),
+                "--out",
+                str(out_dir),
+                *extra,
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+
+    # 1. .fastapi-prod-ready.toml ignore -> excluded from items & SARIF, added to accepted
+    with tempfile.TemporaryDirectory(prefix="fpr_cfg_ignore_") as tmp:
+        proj = Path(tmp) / "project"
+        out_dir = Path(tmp) / "out"
+        shutil.copytree(planted, proj, ignore=shutil.ignore_patterns("expected.json"))
+        (proj / ".fastapi-prod-ready.toml").write_text(
+            'ignore = ["raw-print-calls", "sessionmaker-expire-on-commit"]\n',
+            encoding="utf-8",
+        )
+        proc = run_br(proj, out_dir, "--sarif", "--no-fail")
+        if proc.returncode != 0:
+            problems.append(f"config ignore run exited {proc.returncode}: {proc.stderr}")
+        else:
+            report = json.loads((out_dir / "findings.json").read_text(encoding="utf-8"))
+            item_ids = {i["id"] for i in report.get("items", [])}
+            acc_reasons = [a.get("reason", "") for a in report.get("accepted", [])]
+            for suppressed in ("raw-print-calls", "sessionmaker-expire-on-commit"):
+                if suppressed in item_ids:
+                    problems.append(f"config ignore failed to remove {suppressed} from items")
+                if not any(suppressed in r for r in acc_reasons):
+                    problems.append(f"config ignore missing {suppressed} in accepted: {acc_reasons}")
+            sarif_doc = json.loads((out_dir / "results.sarif").read_text(encoding="utf-8"))
+            sarif_ids = {r.get("ruleId") for r in sarif_doc["runs"][0]["results"]}
+            for suppressed in ("raw-print-calls", "sessionmaker-expire-on-commit"):
+                if suppressed in sarif_ids:
+                    problems.append(f"config ignore leaked {suppressed} into results.sarif")
+
+    # 2. pyproject.toml [tool.fastapi-prod-ready] fallback
+    with tempfile.TemporaryDirectory(prefix="fpr_cfg_pyproj_") as tmp:
+        proj = Path(tmp) / "project"
+        out_dir = Path(tmp) / "out"
+        shutil.copytree(clean, proj, ignore=shutil.ignore_patterns("expected.json"))
+        main_py = proj / "app" / "main.py"
+        main_py.write_text(
+            main_py.read_text(encoding="utf-8") + '\ndef _dbg() -> None:\n    print("debug")\n',
+            encoding="utf-8",
+        )
+        pyproj = proj / "pyproject.toml"
+        pyproj.write_text(
+            pyproj.read_text(encoding="utf-8") + '\n[tool.fastapi-prod-ready]\nignore = ["raw-print-calls"]\n',
+            encoding="utf-8",
+        )
+        proc = run_br(proj, out_dir, "--no-fail")
+        if proc.returncode != 0:
+            problems.append(f"pyproject fallback exited {proc.returncode}: {proc.stderr}")
+        else:
+            report = json.loads((out_dir / "findings.json").read_text(encoding="utf-8"))
+            if any(i["id"] == "raw-print-calls" for i in report.get("items", [])):
+                problems.append("pyproject fallback failed to suppress raw-print-calls")
+            if not any("pyproject.toml [tool.fastapi-prod-ready]" in a.get("location", "") for a in report.get("accepted", [])):
+                problems.append(f"pyproject fallback missing source in accepted: {report.get('accepted')}")
+
+    # 3. [per_file_ignores]
+    with tempfile.TemporaryDirectory(prefix="fpr_cfg_perfile_") as tmp:
+        proj = Path(tmp) / "project"
+        out_dir = Path(tmp) / "out"
+        shutil.copytree(clean, proj, ignore=shutil.ignore_patterns("expected.json"))
+        main_py = proj / "app" / "main.py"
+        main_py.write_text(
+            main_py.read_text(encoding="utf-8") + '\ndef _dbg() -> None:\n    print("debug")\n',
+            encoding="utf-8",
+        )
+        (proj / ".fastapi-prod-ready.toml").write_text(
+            '[per_file_ignores]\n"app/main.py" = ["raw-print-calls"]\n',
+            encoding="utf-8",
+        )
+        proc = run_br(proj, out_dir, "--no-fail")
+        if proc.returncode != 0:
+            problems.append(f"per_file_ignores exited {proc.returncode}: {proc.stderr}")
+        else:
+            report = json.loads((out_dir / "findings.json").read_text(encoding="utf-8"))
+            if any(i["id"] == "raw-print-calls" for i in report.get("items", [])):
+                problems.append("per_file_ignores failed to suppress raw-print-calls on app/main.py")
+            if not any("raw-print-calls" in a.get("reason", "") for a in report.get("accepted", [])):
+                problems.append(f"per_file_ignores missing entry in accepted: {report.get('accepted')}")
+
+    # 4. --fail-on warning threshold vs default vs --no-fail
+    with tempfile.TemporaryDirectory(prefix="fpr_cfg_failon_") as tmp:
+        proj = Path(tmp) / "project"
+        shutil.copytree(clean, proj, ignore=shutil.ignore_patterns("expected.json"))
+        main_py = proj / "app" / "main.py"
+        main_py.write_text(
+            main_py.read_text(encoding="utf-8") + '\ndef _dbg() -> None:\n    print("debug")\n',
+            encoding="utf-8",
+        )
+        p_def = run_br(proj, Path(tmp) / "out_def")
+        p_warn = run_br(proj, Path(tmp) / "out_warn", "--fail-on", "warning")
+        p_nofail = run_br(proj, Path(tmp) / "out_nofail", "--fail-on", "warning", "--no-fail")
+        if p_def.returncode != 0:
+            problems.append(f"warning-only default should exit 0, got {p_def.returncode}")
+        if p_warn.returncode != 1:
+            problems.append(f"warning-only with --fail-on warning should exit 1, got {p_warn.returncode}")
+        if p_nofail.returncode != 0:
+            problems.append(f"--fail-on warning --no-fail should exit 0, got {p_nofail.returncode}")
+
+    # 5. Invalid TOML & unknown keys -> exit 2
+    with tempfile.TemporaryDirectory(prefix="fpr_cfg_err_") as tmp:
+        proj = Path(tmp) / "project"
+        shutil.copytree(clean, proj, ignore=shutil.ignore_patterns("expected.json"))
+        (proj / ".fastapi-prod-ready.toml").write_text("ignore = [\n", encoding="utf-8")
+        p_bad_toml = run_br(proj, Path(tmp) / "out_bad_toml")
+        if p_bad_toml.returncode != 2:
+            problems.append(f"invalid TOML should exit 2, got {p_bad_toml.returncode}")
+
+        (proj / ".fastapi-prod-ready.toml").write_text("bogus_option = true\n", encoding="utf-8")
+        p_unknown = run_br(proj, Path(tmp) / "out_unknown")
+        if p_unknown.returncode != 2:
+            problems.append(f"unknown config key should exit 2, got {p_unknown.returncode}")
+
+    return problems
+
+
+def check_v030_rules() -> None:
+    scripts = Path(__file__).resolve().parent.parent / "skills" / "fastapi-prod-ready" / "scripts"
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "app").mkdir()
+        (root / "app" / "main.py").write_text(
+            "import httpx\n"
+            "from fastapi import FastAPI\n"
+            "from slowapi import Limiter\n"
+            "from slowapi.util import get_remote_address\n\n"
+            "app = FastAPI()\n"
+            "limiter = Limiter(key_func=get_remote_address)\n"
+            "good_limiter = Limiter(key_func=get_remote_address, storage_uri='redis://localhost:6379')\n\n"
+            "@app.get('/bad')\n"
+            "async def bad_route():\n"
+            "    async with httpx.AsyncClient(timeout=5.0) as client:\n"
+            "        return await client.get('https://example.com')\n\n"
+            "@app.get('/allowed')\n"
+            "async def allowed_route():\n"
+            "    async with httpx.AsyncClient(timeout=5.0) as client:  # prod-ready:allow intentional\n"
+            "        return await client.get('https://example.com')\n",
+            encoding="utf-8",
+        )
+        (root / ".fastapi-prod-ready.toml").write_text('fail_on = "warning"\n', encoding="utf-8")
+        out_dir = root / "out"
+        res = subprocess.run(
+            [sys.executable, str(scripts / "backend_report.py"), str(root), "--out", str(out_dir), "--no-fail"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        assert res.returncode == 0, res.stderr
+        data = json.loads((out_dir / "findings.json").read_text(encoding="utf-8"))
+        ids = {item["id"]: item for item in data["items"]}
+        assert "httpx-client-per-request" in ids, f"Missing httpx-client-per-request: {ids.keys()}"
+        assert len(ids["httpx-client-per-request"]["locations"]) == 1, ids["httpx-client-per-request"]
+        assert "in-memory-rate-limiter" in ids, f"Missing in-memory-rate-limiter: {ids.keys()}"
+        assert len(ids["in-memory-rate-limiter"]["locations"]) == 1, ids["in-memory-rate-limiter"]
+        assert data.get("fail_on") == "warning", f"Expected fail_on=warning, got {data.get('fail_on')}"
+
+
 def main(argv: list[str] | None = None) -> int:
     selected = set(argv or sys.argv[1:])
     failed = 0
@@ -597,6 +906,43 @@ def main(argv: list[str] | None = None) -> int:
         else:
             failed += 1
             print("FAIL  probe")
+            for p in problems:
+                print(f"      - {p}")
+
+    if not selected or "sarif" in selected:
+        total_checks += 1
+        problems = check_sarif()
+        if not problems:
+            print("PASS  sarif")
+        else:
+            failed += 1
+            print("FAIL  sarif")
+            for p in problems:
+                print(f"      - {p}")
+
+    if not selected or "config" in selected:
+        total_checks += 1
+        problems = check_config()
+        if not problems:
+            print("PASS  config")
+        else:
+            failed += 1
+            print("FAIL  config")
+            for p in problems:
+                print(f"      - {p}")
+
+    if not selected or "v030_rules" in selected:
+        total_checks += 1
+        problems = []
+        try:
+            check_v030_rules()
+        except AssertionError as exc:
+            problems.append(str(exc))
+        if not problems:
+            print("PASS  v030_rules")
+        else:
+            failed += 1
+            print("FAIL  v030_rules")
             for p in problems:
                 print(f"      - {p}")
 

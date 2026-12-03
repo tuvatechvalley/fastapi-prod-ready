@@ -1,0 +1,136 @@
+name: "FastAPI Prod Ready Audit"
+description: "Zero-dependency AST, migration, and security audit for FastAPI + PostgreSQL + SQLAlchemy 2.0 backends with SARIF output."
+branding:
+  icon: "shield"
+  color: "green"
+
+inputs:
+  project-path:
+    description: "Path to the FastAPI project root to audit."
+    required: false
+    default: "."
+  python-version:
+    description: "Python version to use (3.11+)."
+    required: false
+    default: "3.11"
+  out-dir:
+    description: "Directory where BACKEND_REPORT.md, findings.json, and results.sarif are written."
+    required: false
+    default: "reports/fastapi-prod-ready"
+  skip-migrations:
+    description: "Set to 'true' to skip Alembic/SQL migration checks."
+    required: false
+    default: "false"
+  migrations-since:
+    description: "Only audit Alembic revisions newer than this revision ID."
+    required: false
+    default: ""
+  sarif:
+    description: "Set to 'true' to generate results.sarif for GitHub Code Scanning."
+    required: false
+    default: "true"
+  fail-on-blocking:
+    description: "Set to 'true' to fail the step when blocking findings are detected."
+    required: false
+    default: "true"
+  fail-on:
+    description: "Minimum severity level to fail the step ('blocking' or 'warning'; defaults to config or 'blocking')."
+    required: false
+    default: ""
+  config-file:
+    description: "Optional path to a .fastapi-prod-ready.toml or pyproject.toml config file."
+    required: false
+    default: ""
+
+outputs:
+  verdict:
+    description: "Audit verdict (READY, ALMOST READY, or NOT READY)."
+    value: ${{ steps.audit.outputs.verdict }}
+  blocking-count:
+    description: "Number of blocking findings."
+    value: ${{ steps.audit.outputs.blocking-count }}
+  warning-count:
+    description: "Number of warning findings."
+    value: ${{ steps.audit.outputs.warning-count }}
+  sarif-file:
+    description: "Path to the generated results.sarif file (empty if sarif input is false)."
+    value: ${{ steps.audit.outputs.sarif-file }}
+  report-file:
+    description: "Path to the generated BACKEND_REPORT.md file."
+    value: ${{ steps.audit.outputs.report-file }}
+  findings-file:
+    description: "Path to the generated findings.json file."
+    value: ${{ steps.audit.outputs.findings-file }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Run fastapi-prod-ready audit
+      id: audit
+      shell: bash
+      env:
+        FPR_PROJECT_PATH: ${{ inputs.project-path }}
+        FPR_OUT_DIR: ${{ inputs.out-dir }}
+        FPR_SKIP_MIGRATIONS: ${{ inputs.skip-migrations }}
+        FPR_MIGRATIONS_SINCE: ${{ inputs.migrations-since }}
+        FPR_SARIF: ${{ inputs.sarif }}
+        FPR_FAIL_ON_BLOCKING: ${{ inputs.fail-on-blocking }}
+        FPR_FAIL_ON: ${{ inputs.fail-on }}
+        FPR_CONFIG_FILE: ${{ inputs.config-file }}
+        FPR_ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        ARGS=("$FPR_PROJECT_PATH" "--out" "$FPR_OUT_DIR" "--no-fail")
+        if [ "$FPR_SKIP_MIGRATIONS" = "true" ]; then
+          ARGS+=("--skip-migrations")
+        fi
+        if [ -n "$FPR_MIGRATIONS_SINCE" ]; then
+          ARGS+=("--migrations-since" "$FPR_MIGRATIONS_SINCE")
+        fi
+        if [ "$FPR_SARIF" = "true" ]; then
+          ARGS+=("--sarif")
+        fi
+        if [ -n "$FPR_CONFIG_FILE" ]; then
+          ARGS+=("--config" "$FPR_CONFIG_FILE")
+        fi
+        if [ -n "$FPR_FAIL_ON" ]; then
+          ARGS+=("--fail-on" "$FPR_FAIL_ON")
+        fi
+
+        python "$FPR_ACTION_PATH/skills/fastapi-prod-ready/scripts/backend_report.py" "${ARGS[@]}"
+
+        FINDINGS_FILE="$FPR_OUT_DIR/findings.json"
+        REPORT_FILE="$FPR_OUT_DIR/BACKEND_REPORT.md"
+        SARIF_FILE=""
+        if [ "$FPR_SARIF" = "true" ]; then
+          SARIF_FILE="$FPR_OUT_DIR/results.sarif"
+        fi
+
+        VERDICT=$(python -c 'import json, sys; d = json.load(open(sys.argv[1], encoding="utf-8")); print(d["verdict"])' "$FINDINGS_FILE")
+        BLOCKING=$(python -c 'import json, sys; d = json.load(open(sys.argv[1], encoding="utf-8")); print(d["counts"]["blocking"])' "$FINDINGS_FILE")
+        WARNINGS=$(python -c 'import json, sys; d = json.load(open(sys.argv[1], encoding="utf-8")); print(d["counts"]["warning"])' "$FINDINGS_FILE")
+        EFFECTIVE_FAIL_ON=$(python -c 'import json, sys; d = json.load(open(sys.argv[1], encoding="utf-8")); print(d.get("fail_on", "blocking"))' "$FINDINGS_FILE")
+
+        {
+          echo "verdict=$VERDICT"
+          echo "blocking-count=$BLOCKING"
+          echo "warning-count=$WARNINGS"
+          echo "sarif-file=$SARIF_FILE"
+          echo "report-file=$REPORT_FILE"
+          echo "findings-file=$FINDINGS_FILE"
+        } >> "$GITHUB_OUTPUT"
+
+        if [ "$EFFECTIVE_FAIL_ON" = "warning" ]; then
+          if [ "$((BLOCKING + WARNINGS))" -gt 0 ]; then
+            echo "::error::fastapi-prod-ready found $BLOCKING blocking and $WARNINGS warning issue(s). See $REPORT_FILE."
+            exit 1
+          fi
+        elif [ "$FPR_FAIL_ON_BLOCKING" = "true" ] && [ "$BLOCKING" -gt 0 ]; then
+          echo "::error::fastapi-prod-ready found $BLOCKING blocking issue(s). See $REPORT_FILE."
+          exit 1
+        fi

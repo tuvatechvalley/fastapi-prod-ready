@@ -2084,6 +2084,8 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
         )
 
     findings.extend(_check_dockerfile(root))
+    from extra_rules import audit_extra_rules
+    findings.extend(audit_extra_rules(root))
     return findings
 
 
