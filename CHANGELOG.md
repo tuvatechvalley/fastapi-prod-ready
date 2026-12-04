@@ -2,7 +2,7 @@
 
 Versions follow [semantic versioning](https://semver.org). While the version is `0.x`, check titles and severities may evolve based on real-world backend feedback.
 
-## [Unreleased]
+## [0.3.1] - 2026-12-04
 
 ### Added
 - **Async lazy relationship access check (`async-lazy-relationship-access` in `ast_audit.py`):** detects `async def` queries (`select(Model)`, `db.get(Model, ...)`, `db.scalars(...)`) that access a non-eager SQLAlchemy `relationship()` attribute without `selectinload`/`joinedload`/`subqueryload`/`immediateload`/`contains_eager` (or `awaitable_attrs` / `db.refresh(..., [...])`), preventing runtime `MissingGreenlet` and `lazy="raise"` crashes.

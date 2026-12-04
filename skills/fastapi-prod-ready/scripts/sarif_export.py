@@ -86,7 +86,7 @@ def _extract_item(item: Any) -> dict[str, Any]:
 def findings_to_sarif(
     findings: Iterable[Any],
     *,
-    tool_version: str = "0.3.0",
+    tool_version: str = "0.3.1",
 ) -> dict[str, Any]:
     rules_by_id: dict[str, dict[str, Any]] = {}
     results: list[dict[str, Any]] = []
@@ -174,7 +174,7 @@ def write_sarif_report(
     findings: Iterable[Any],
     output_path: Path,
     *,
-    tool_version: str = "0.3.0",
+    tool_version: str = "0.3.1",
 ) -> Path:
     payload = findings_to_sarif(findings, tool_version=tool_version)
     output_path.parent.mkdir(parents=True, exist_ok=True)
