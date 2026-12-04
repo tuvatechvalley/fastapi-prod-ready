@@ -2,6 +2,16 @@
 
 Versions follow [semantic versioning](https://semver.org). While the version is `0.x`, check titles and severities may evolve based on real-world backend feedback.
 
+## [Unreleased]
+
+### Added
+- **Async lazy relationship access check (`async-lazy-relationship-access` in `ast_audit.py`):** detects `async def` queries (`select(Model)`, `db.get(Model, ...)`, `db.scalars(...)`) that access a non-eager SQLAlchemy `relationship()` attribute without `selectinload`/`joinedload`/`subqueryload`/`immediateload`/`contains_eager` (or `awaitable_attrs` / `db.refresh(..., [...])`), preventing runtime `MissingGreenlet` and `lazy="raise"` crashes.
+- **Regression & decoy tests (`check_prod_edge_cases` in `tests/run.py`):** verifies recall and zero false positives across async relationship loading, CORS middleware variants, and PostgreSQL `statement_timeout` configurations.
+
+### Improved
+- **CORS wildcard + credentials detection (`unsafe-cors-wildcard`):** now also catches `Middleware(CORSMiddleware, ...)`, direct `CORSMiddleware(app, ...)` ASGI wrapping, `**kwargs` unpacking, and `os.getenv(..., "*").split(",")` fallbacks while ignoring safe filter comprehensions (`if o != "*"`).
+- **PostgreSQL `statement_timeout` detection (`async-engine-pool-config`):** flags explicitly disabled timeouts (`"0"`, `0`, `None`, `"0ms"`, `"0s"`), resolves nested `server_settings` variables inside `connect_args`, and recognizes `SET statement_timeout` in SQLAlchemy `@event.listens_for(..., "connect")` listeners and DSN URLs.
+
 ## [0.3.0] - 2026-12-03
 
 ### Added

@@ -804,6 +804,458 @@ def _direct_blocking_call_label(
     return None
 
 
+EAGER_RELATIONSHIP_LAZY_MODES = {"selectin", "joined", "subquery", "immediate", "noload", "write_only"}
+EAGER_LOADER_CALLS = {"selectinload", "joinedload", "subqueryload", "immediateload", "contains_eager"}
+_STMT_CHAIN_METHODS = {
+    "where",
+    "filter",
+    "filter_by",
+    "options",
+    "order_by",
+    "group_by",
+    "having",
+    "limit",
+    "offset",
+    "join",
+    "outerjoin",
+    "distinct",
+    "with_for_update",
+    "execution_options",
+    "params",
+    "add_columns",
+}
+_DISABLED_TIMEOUT_VALUES = {"", "0", "0ms", "0s", "0min"}
+
+
+def _is_disabled_timeout_expr(node: ast.AST | None) -> bool:
+    if node is None:
+        return True
+    if isinstance(node, ast.Constant):
+        if node.value is None or node.value is False:
+            return True
+        if isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+            return node.value <= 0
+        if isinstance(node.value, str):
+            return node.value.strip().lower() in _DISABLED_TIMEOUT_VALUES
+    return False
+
+
+def _options_str_has_active_stmt_timeout(text: str) -> bool:
+    m = re.search(r"statement_timeout\s*(?:=|\s+)\s*([^\s'\"&]+)", text, re.IGNORECASE)
+    if not m:
+        return False
+    val = m.group(1).strip().lower()
+    return val not in _DISABLED_TIMEOUT_VALUES
+
+
+def _dict_node_has_active_stmt_timeout(
+    node: ast.AST | None,
+    dict_vars: dict[str, dict[str, ast.AST]],
+    *,
+    _depth: int = 0,
+) -> bool:
+    if node is None or _depth > 3:
+        return False
+    if isinstance(node, ast.Name) and node.id in dict_vars:
+        for k, v in dict_vars[node.id].items():
+            kl = k.lower()
+            if kl in {"statement_timeout", "command_timeout"}:
+                if not _is_disabled_timeout_expr(v):
+                    return True
+            elif kl == "options":
+                sv = const_str(v)
+                if sv is not None:
+                    if _options_str_has_active_stmt_timeout(sv):
+                        return True
+                elif _dict_contains_key_or_text(v, "statement_timeout"):
+                    return True
+            elif _dict_node_has_active_stmt_timeout(v, dict_vars, _depth=_depth + 1):
+                return True
+        return False
+    if isinstance(node, ast.Dict):
+        for k, v in zip(node.keys, node.values):
+            if k is None and v is not None:
+                if _dict_node_has_active_stmt_timeout(v, dict_vars, _depth=_depth + 1):
+                    return True
+                continue
+            ks = const_str(k)
+            if ks is None:
+                continue
+            kl = ks.lower()
+            if kl in {"statement_timeout", "command_timeout"}:
+                if not _is_disabled_timeout_expr(v):
+                    return True
+            elif kl == "options":
+                sv = const_str(v)
+                if sv is not None:
+                    if _options_str_has_active_stmt_timeout(sv):
+                        return True
+                elif _dict_contains_key_or_text(v, "statement_timeout"):
+                    return True
+            elif _dict_node_has_active_stmt_timeout(v, dict_vars, _depth=_depth + 1):
+                return True
+        return False
+    if isinstance(node, ast.Call):
+        for kw in node.keywords:
+            if kw.arg is None:
+                if _dict_node_has_active_stmt_timeout(kw.value, dict_vars, _depth=_depth + 1):
+                    return True
+                continue
+            kl = kw.arg.lower()
+            if kl in {"statement_timeout", "command_timeout"}:
+                if not _is_disabled_timeout_expr(kw.value):
+                    return True
+            elif _dict_node_has_active_stmt_timeout(kw.value, dict_vars, _depth=_depth + 1):
+                return True
+        for arg in node.args:
+            if _dict_node_has_active_stmt_timeout(arg, dict_vars, _depth=_depth + 1):
+                return True
+        return False
+    sv = const_str(node)
+    if sv is not None:
+        return _options_str_has_active_stmt_timeout(sv)
+    return False
+
+
+def _has_connect_event_stmt_timeout(tree: ast.AST) -> bool:
+    """True if the module configures `SET statement_timeout` via a SQLAlchemy `connect` listener."""
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            is_connect_listener = any(
+                isinstance(d, ast.Call)
+                and dotted_name(d.func).endswith("listens_for")
+                and any(const_str(a) == "connect" for a in d.args)
+                for d in node.decorator_list
+            )
+            if is_connect_listener:
+                for sub in ast.walk(node):
+                    sv = const_str(sub)
+                    if sv and _options_str_has_active_stmt_timeout(sv):
+                        return True
+    return False
+
+
+def _origins_expr_allows_wildcard(
+    node: ast.AST | None,
+    module_var_exprs: dict[str, ast.AST],
+    settings_wildcard_fields: set[str],
+    *,
+    _depth: int = 0,
+) -> bool:
+    """True when an `allow_origins=` expression resolves to wildcard `*` (without matching `!= "*"` filters)."""
+    if node is None or _depth > 3:
+        return False
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return any(
+            _origins_expr_allows_wildcard(e, module_var_exprs, settings_wildcard_fields, _depth=_depth + 1)
+            for e in node.elts
+        )
+    if const_str(node) == "*":
+        return True
+    if isinstance(node, ast.Name) and node.id in module_var_exprs:
+        return _origins_expr_allows_wildcard(
+            module_var_exprs[node.id], module_var_exprs, settings_wildcard_fields, _depth=_depth + 1
+        )
+    if isinstance(node, ast.Attribute) and node.attr in settings_wildcard_fields:
+        return True
+    if isinstance(node, ast.IfExp):
+        return _origins_expr_allows_wildcard(
+            node.body, module_var_exprs, settings_wildcard_fields, _depth=_depth + 1
+        ) or _origins_expr_allows_wildcard(
+            node.orelse, module_var_exprs, settings_wildcard_fields, _depth=_depth + 1
+        )
+    if isinstance(node, ast.BoolOp):
+        return any(
+            _origins_expr_allows_wildcard(v, module_var_exprs, settings_wildcard_fields, _depth=_depth + 1)
+            for v in node.values
+        )
+    if isinstance(node, ast.Call):
+        fname = dotted_name(node.func)
+        base = fname.split(".")[-1]
+        # e.g. os.getenv("CORS_ORIGINS", "*").split(",") or os.environ.get("CORS_ORIGINS", "*").split(",")
+        if base == "split" and isinstance(node.func, ast.Attribute):
+            return _origins_expr_allows_wildcard(
+                node.func.value, module_var_exprs, settings_wildcard_fields, _depth=_depth + 1
+            )
+        if base in {"getenv", "get"} and (fname.startswith(("os.", "environ.")) or base == "getenv"):
+            default_arg = node.args[1] if len(node.args) >= 2 else get_kwarg(node, "default")
+            return _origins_expr_allows_wildcard(
+                default_arg, module_var_exprs, settings_wildcard_fields, _depth=_depth + 1
+            )
+    return False
+
+
+def _extract_select_model(
+    expr: ast.AST | None,
+    orm_lazy_rels: dict[str, set[str]],
+    stmt_models: dict[str, str],
+) -> str | None:
+    if expr is None:
+        return None
+    if isinstance(expr, ast.Name):
+        return stmt_models.get(expr.id)
+    if isinstance(expr, ast.Await):
+        return _extract_select_model(expr.value, orm_lazy_rels, stmt_models)
+    if isinstance(expr, ast.Call):
+        fname = dotted_name(expr.func)
+        base = fname.split(".")[-1]
+        if base == "select" and expr.args:
+            m = dotted_name(expr.args[0]).split(".")[-1]
+            if m in orm_lazy_rels:
+                return m
+        if isinstance(expr.func, ast.Attribute) and expr.func.attr in _STMT_CHAIN_METHODS:
+            return _extract_select_model(expr.func.value, orm_lazy_rels, stmt_models)
+    return None
+
+
+def _extract_db_query_result_kind(
+    expr: ast.AST | None,
+    orm_lazy_rels: dict[str, set[str]],
+    stmt_models: dict[str, str],
+    result_models: dict[str, str],
+) -> tuple[str | None, str | None]:
+    """Return (kind, model_name) where kind is 'instance', 'collection', or 'result'."""
+    if expr is None:
+        return None, None
+    if isinstance(expr, ast.Await):
+        return _extract_db_query_result_kind(expr.value, orm_lazy_rels, stmt_models, result_models)
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute):
+        attr = expr.func.attr
+        recv = expr.func.value
+        recv_name = dotted_name(recv).lower()
+        # db.get(Model, pk)
+        if attr == "get" and expr.args and any(k in recv_name for k in ("db", "session", "sess", "uow")):
+            m = dotted_name(expr.args[0]).split(".")[-1]
+            if m in orm_lazy_rels:
+                return "instance", m
+        # db.scalar(select(Model)...)
+        if attr == "scalar" and expr.args and any(k in recv_name for k in ("db", "session", "sess", "uow")):
+            m = _extract_select_model(expr.args[0], orm_lazy_rels, stmt_models)
+            if m:
+                return "instance", m
+        # db.scalars(select(Model)...)
+        if attr == "scalars" and expr.args and any(k in recv_name for k in ("db", "session", "sess", "uow")):
+            m = _extract_select_model(expr.args[0], orm_lazy_rels, stmt_models)
+            if m:
+                return "collection", m
+        # db.execute(select(Model)...)
+        if attr == "execute" and expr.args and any(k in recv_name for k in ("db", "session", "sess", "uow")):
+            m = _extract_select_model(expr.args[0], orm_lazy_rels, stmt_models)
+            if m:
+                return "result", m
+        # result.scalar() / scalar_one() / scalar_one_or_none() / first()
+        if attr in {"scalar", "scalar_one", "scalar_one_or_none", "first"}:
+            if isinstance(recv, ast.Name) and recv.id in result_models:
+                return "instance", result_models[recv.id]
+            rkind, rmodel = _extract_db_query_result_kind(recv, orm_lazy_rels, stmt_models, result_models)
+            if rkind in {"result", "collection"} and rmodel:
+                return "instance", rmodel
+        # result.scalars() / result.scalars().all() / result.unique()
+        if attr in {"scalars", "all", "unique"}:
+            if isinstance(recv, ast.Name) and recv.id in result_models:
+                return "collection", result_models[recv.id]
+            rkind, rmodel = _extract_db_query_result_kind(recv, orm_lazy_rels, stmt_models, result_models)
+            if rkind in {"result", "collection"} and rmodel:
+                return "collection", rmodel
+    return None, None
+
+
+def _collect_eager_loaded_rels(func: ast.AsyncFunctionDef) -> tuple[set[str], set[str]]:
+    """Return (eager_rel_names, dynamically_refreshed_vars) inside an async function."""
+    eager_rels: set[str] = set()
+    dyn_refreshed_vars: set[str] = set()
+
+    def _walk_no_nested(node: ast.AST) -> Iterable[ast.AST]:
+        stack = list(getattr(node, "body", []))
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            yield cur
+            stack.extend(ast.iter_child_nodes(cur))
+
+    for sub in _walk_no_nested(func):
+        if not isinstance(sub, ast.Call):
+            continue
+        base = dotted_name(sub.func).split(".")[-1]
+        if base in EAGER_LOADER_CALLS:
+            for arg in list(sub.args) + [kw.value for kw in sub.keywords]:
+                for inner in ast.walk(arg):
+                    if isinstance(inner, ast.Attribute):
+                        eager_rels.add(inner.attr)
+                    elif isinstance(inner, ast.Constant) and isinstance(inner.value, str):
+                        eager_rels.add(inner.value)
+        elif isinstance(sub.func, ast.Attribute) and sub.func.attr == "refresh" and sub.args:
+            attrs_arg = get_kwarg(sub, "attribute_names")
+            if attrs_arg is None and len(sub.args) >= 2:
+                attrs_arg = sub.args[1]
+            if attrs_arg is not None:
+                found_any = False
+                if isinstance(attrs_arg, (ast.List, ast.Tuple, ast.Set)):
+                    for elt in attrs_arg.elts:
+                        s = const_str(elt)
+                        if s:
+                            eager_rels.add(s)
+                            found_any = True
+                if not found_any and isinstance(sub.args[0], ast.Name):
+                    dyn_refreshed_vars.add(sub.args[0].id)
+    return eager_rels, dyn_refreshed_vars
+
+
+def _find_async_lazy_rel_accesses(
+    func: ast.AsyncFunctionDef,
+    orm_lazy_rels: dict[str, set[str]],
+    lines: list[str],
+    rel: str,
+) -> list[str]:
+    """Detect lazy/raise SQLAlchemy relationship accesses on queried ORM instances without eager loading."""
+    if not orm_lazy_rels:
+        return []
+
+    eager_rels, dyn_refreshed_vars = _collect_eager_loaded_rels(func)
+    stmt_models: dict[str, str] = {}
+    result_models: dict[str, str] = {}
+    orm_vars: dict[str, str] = {}
+    orm_collections: dict[str, str] = {}
+    hits: list[str] = []
+
+    def _invalidate_stmt_passed_to_helper(node: ast.AST) -> None:
+        if not isinstance(node, ast.Call):
+            return
+        fname = dotted_name(node.func)
+        base = fname.split(".")[-1]
+        if base in {"execute", "scalar", "scalars"} or base in _STMT_CHAIN_METHODS:
+            return
+        for arg in list(node.args) + [kw.value for kw in node.keywords]:
+            if isinstance(arg, ast.Name) and arg.id in stmt_models:
+                stmt_models.pop(arg.id, None)
+
+    def _scan_expr(expr: ast.AST, extra_vars: dict[str, str] | None = None) -> None:
+        local_orm = {**orm_vars, **(extra_vars or {})}
+        if isinstance(expr, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            comp_vars = dict(local_orm)
+            for gen in expr.generators:
+                _scan_expr(gen.iter, comp_vars)
+                iter_model: str | None = None
+                if isinstance(gen.iter, ast.Name) and gen.iter.id in orm_collections:
+                    iter_model = orm_collections[gen.iter.id]
+                else:
+                    ikind, imodel = _extract_db_query_result_kind(
+                        gen.iter, orm_lazy_rels, stmt_models, result_models
+                    )
+                    if ikind == "collection" and imodel:
+                        iter_model = imodel
+                if iter_model and isinstance(gen.target, ast.Name):
+                    comp_vars[gen.target.id] = iter_model
+                for cond in gen.ifs:
+                    _scan_expr(cond, comp_vars)
+            if isinstance(expr, ast.DictComp):
+                _scan_expr(expr.key, comp_vars)
+                _scan_expr(expr.value, comp_vars)
+            else:
+                _scan_expr(expr.elt, comp_vars)
+            return
+
+        if isinstance(expr, ast.Attribute) and isinstance(expr.ctx, ast.Load):
+            if not (isinstance(expr.value, ast.Attribute) and expr.value.attr == "awaitable_attrs"):
+                model_name: str | None = None
+                if isinstance(expr.value, ast.Name) and expr.value.id in local_orm and expr.value.id not in dyn_refreshed_vars:
+                    model_name = local_orm[expr.value.id]
+                else:
+                    ikind, imodel = _extract_db_query_result_kind(
+                        expr.value, orm_lazy_rels, stmt_models, result_models
+                    )
+                    if ikind == "instance" and imodel:
+                        model_name = imodel
+                if (
+                    model_name
+                    and expr.attr in orm_lazy_rels.get(model_name, set())
+                    and expr.attr not in eager_rels
+                    and not is_line_allowed(lines, expr.lineno)
+                ):
+                    hits.append(f"{rel}:{expr.lineno} ({model_name}.{expr.attr} in {func.name})")
+
+        if isinstance(expr, ast.Call):
+            _invalidate_stmt_passed_to_helper(expr)
+
+        for child in ast.iter_child_nodes(expr):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                continue
+            _scan_expr(child, extra_vars)
+
+    def _walk_stmts(stmts: list[ast.stmt]) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                val = stmt.value
+                targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+                if val is not None:
+                    _scan_expr(val)
+                    sm = _extract_select_model(val, orm_lazy_rels, stmt_models)
+                    kind, qmodel = _extract_db_query_result_kind(val, orm_lazy_rels, stmt_models, result_models)
+                    for t in targets:
+                        if isinstance(t, ast.Name):
+                            # Clear stale bindings on reassignment
+                            stmt_models.pop(t.id, None)
+                            result_models.pop(t.id, None)
+                            orm_vars.pop(t.id, None)
+                            orm_collections.pop(t.id, None)
+                            if sm:
+                                stmt_models[t.id] = sm
+                            elif kind == "result" and qmodel:
+                                result_models[t.id] = qmodel
+                            elif kind == "instance" and qmodel:
+                                orm_vars[t.id] = qmodel
+                            elif kind == "collection" and qmodel:
+                                orm_collections[t.id] = qmodel
+            elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                _scan_expr(stmt.iter)
+                iter_model: str | None = None
+                if isinstance(stmt.iter, ast.Name) and stmt.iter.id in orm_collections:
+                    iter_model = orm_collections[stmt.iter.id]
+                else:
+                    ikind, imodel = _extract_db_query_result_kind(
+                        stmt.iter, orm_lazy_rels, stmt_models, result_models
+                    )
+                    if ikind == "collection" and imodel:
+                        iter_model = imodel
+                prev = orm_vars.get(stmt.target.id) if isinstance(stmt.target, ast.Name) else None
+                if iter_model and isinstance(stmt.target, ast.Name):
+                    orm_vars[stmt.target.id] = iter_model
+                _walk_stmts(stmt.body)
+                if iter_model and isinstance(stmt.target, ast.Name):
+                    if prev is None:
+                        orm_vars.pop(stmt.target.id, None)
+                    else:
+                        orm_vars[stmt.target.id] = prev
+                _walk_stmts(stmt.orelse)
+            elif isinstance(stmt, ast.If):
+                _scan_expr(stmt.test)
+                _walk_stmts(stmt.body)
+                _walk_stmts(stmt.orelse)
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                for item in stmt.items:
+                    _scan_expr(item.context_expr)
+                _walk_stmts(stmt.body)
+            elif isinstance(stmt, ast.Try):
+                _walk_stmts(stmt.body)
+                for h in stmt.handlers:
+                    _walk_stmts(h.body)
+                _walk_stmts(stmt.orelse)
+                _walk_stmts(stmt.finalbody)
+            elif isinstance(stmt, ast.While):
+                _scan_expr(stmt.test)
+                _walk_stmts(stmt.body)
+                _walk_stmts(stmt.orelse)
+            else:
+                for child in ast.iter_child_nodes(stmt):
+                    _scan_expr(child)
+
+    _walk_stmts(func.body)
+    return hits
+
+
 def _expr_contains_wildcard_origin(node: ast.AST | None) -> bool:
     if node is None:
         return False
@@ -1205,6 +1657,7 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
 
     missing_expire_on_commit: list[str] = []
     missing_lazy_raise: list[str] = []
+    async_lazy_rel_locs: list[str] = []
     bg_task_db_locs: list[str] = []
     tx_http_locs: list[str] = []
     engine_missing_critical: list[str] = []
@@ -1233,10 +1686,11 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
     readiness_checks_db = False
     generic_health_locs: list[str] = []
 
-    # Pass 1: parse all files, identify CLI/seed files, BaseSettings CORS wildcards, and sync blocking helpers
+    # Pass 1: parse all files, identify CLI/seed files, ORM relationships, BaseSettings CORS wildcards, and sync blocking helpers
     parsed_files: list[tuple[Path, str, list[str], ast.Module, bool]] = []
     file_blocking_helpers: dict[str, dict[str, str]] = {}
     module_blocking_helpers: dict[str, dict[str, str]] = {}
+    orm_lazy_rels: dict[str, set[str]] = {}
 
     for path in py_files:
         lines = read_lines(path)
@@ -1251,7 +1705,7 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
 
         mod_aliases, sym_imports = collect_imports(tree)
 
-        # Collect BaseSettings wildcard CORS defaults
+        # Collect BaseSettings wildcard CORS defaults and ORM lazy/raise relationships
         for node in tree.body:
             if isinstance(node, ast.ClassDef):
                 if any(dotted_name(b).split(".")[-1] in {"BaseSettings", "Settings"} for b in node.bases):
@@ -1266,6 +1720,18 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
                             if not is_line_allowed(lines, stmt.lineno) and _expr_contains_wildcard_origin(val):
                                 settings_wildcard_fields.add(tname)
                                 settings_cors_wildcards.append(f"{rel}:{stmt.lineno} ({node.name}.{tname})")
+                if _is_orm_model_class(node):
+                    for stmt in node.body:
+                        col_name = None
+                        call = None
+                        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name) and isinstance(stmt.value, ast.Call):
+                            col_name, call = stmt.targets[0].id, stmt.value
+                        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and isinstance(stmt.value, ast.Call):
+                            col_name, call = stmt.target.id, stmt.value
+                        if col_name and call is not None and dotted_name(call.func).split(".")[-1] == "relationship":
+                            lazy_val = const_str(get_kwarg(call, "lazy"))
+                            if lazy_val not in EAGER_RELATIONSHIP_LAZY_MODES:
+                                orm_lazy_rels.setdefault(node.name, set()).add(col_name)
 
         # Collect project sync helpers containing direct blocking calls (2-pass call-graph)
         if not is_cli:
@@ -1289,6 +1755,7 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
         router_auth_vars, router_rbac_vars = collect_router_auth_vars(tree)
         router_prefixes = collect_router_prefixes(tree)
         dict_vars = _collect_dict_vars(tree)
+        has_connect_timeout_listener = _has_connect_event_stmt_timeout(tree)
 
         module_var_exprs: dict[str, ast.AST] = {}
         module_mutables: dict[str, int] = {}
@@ -1402,13 +1869,12 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
                     has_pool_size = "pool_size" in ekws
                     has_max_overflow = "max_overflow" in ekws
                     connect_args = ekws.get("connect_args")
-                    if isinstance(connect_args, ast.Name) and connect_args.id in dict_vars:
-                        has_stmt_timeout = any(
-                            "statement_timeout" in k or "command_timeout" in k or _dict_contains_key_or_text(v, "statement_timeout")
-                            for k, v in dict_vars[connect_args.id].items()
-                        )
-                    else:
-                        has_stmt_timeout = _dict_contains_key_or_text(connect_args, "statement_timeout") or _dict_contains_key_or_text(connect_args, "command_timeout")
+                    has_url_timeout = bool(first_arg_str and _options_str_has_active_stmt_timeout(first_arg_str))
+                    has_stmt_timeout = (
+                        has_connect_timeout_listener
+                        or has_url_timeout
+                        or _dict_node_has_active_stmt_timeout(connect_args, dict_vars)
+                    )
 
                     crit_missing: list[str] = []
                     if pre_ping is not True and not uses_null_pool:
@@ -1428,19 +1894,16 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
                     elif pool_missing:
                         engine_missing_pool.append(f"{rel}:{node.lineno} ({base_fname}: missing {', '.join(pool_missing)})")
 
-                if base_fname == "add_middleware" and node.args and dotted_name(node.args[0]).endswith("CORSMiddleware"):
+                is_cors_call = (
+                    (base_fname in {"add_middleware", "Middleware"} and node.args and dotted_name(node.args[0]).endswith("CORSMiddleware"))
+                    or base_fname == "CORSMiddleware"
+                )
+                if is_cors_call:
                     if not is_line_allowed(lines, node.lineno):
-                        origins = get_kwarg(node, "allow_origins")
-                        creds = const_bool(get_kwarg(node, "allow_credentials"))
-                        has_star = False
-                        if isinstance(origins, (ast.List, ast.Tuple, ast.Set)):
-                            has_star = any(const_str(e) == "*" for e in origins.elts)
-                        elif const_str(origins) == "*":
-                            has_star = True
-                        elif isinstance(origins, ast.Name) and origins.id in module_var_exprs:
-                            has_star = _expr_contains_wildcard_origin(module_var_exprs[origins.id])
-                        elif isinstance(origins, ast.Attribute) and origins.attr in settings_wildcard_fields:
-                            has_star = True
+                        ckws = _resolved_engine_kwargs(node, dict_vars)
+                        origins = ckws.get("allow_origins")
+                        creds = const_bool(ckws.get("allow_credentials"))
+                        has_star = _origins_expr_allows_wildcard(origins, module_var_exprs, settings_wildcard_fields)
                         if has_star and creds is True:
                             unsafe_cors_locs.append(f"{rel}:{node.lineno}")
 
@@ -1556,6 +2019,12 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
                     tx_http_locs.extend(
                         _find_autobegin_tx_http_calls(node, mod_aliases, sym_imports, lines, rel, explicit_begin_lines)
                     )
+
+                    # Async lazy/raise relationship access without eager loading (MissingGreenlet)
+                    if orm_lazy_rels:
+                        async_lazy_rel_locs.extend(
+                            _find_async_lazy_rel_accesses(node, orm_lazy_rels, lines, rel)
+                        )
 
                 # RMW & check-then-insert race checks
                 if not is_line_allowed(lines, node.lineno):
@@ -1714,6 +2183,7 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
     tx_http_locs = _dedup(tx_http_locs)
     blocking_calls = _dedup(blocking_calls)
     global_state_locs = _dedup(global_state_locs)
+    async_lazy_rel_locs = _dedup(async_lazy_rel_locs)
 
     findings: list[Finding] = []
 
@@ -1861,6 +2331,19 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
             )
         )
 
+    if async_lazy_rel_locs:
+        findings.append(
+            Finding(
+                id="async-lazy-relationship-access",
+                section="PostgreSQL & SQLAlchemy 2.0",
+                level="warning",
+                title="Async query accesses lazy relationship without eager loading",
+                detail=f"Accessing a SQLAlchemy `relationship()` on a queried ORM object without `selectinload`/`joinedload` raises `MissingGreenlet` (or `InvalidRequestError` with `lazy='raise'`) at runtime: {', '.join(async_lazy_rel_locs)}.",
+                fix="Eager-load the relationship in the query with `.options(selectinload(Model.rel))` or `.options(joinedload(Model.rel))`, or load explicitly via `await obj.awaitable_attrs.<rel>` / `await db.refresh(obj, ['<rel>'])`.",
+                locations=async_lazy_rel_locs,
+            )
+        )
+
     if engine_missing_critical:
         findings.append(
             Finding(
@@ -1868,8 +2351,8 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
                 section="PostgreSQL & SQLAlchemy 2.0",
                 level="warning",
                 title="Database engine missing pool_pre_ping or statement_timeout",
-                detail=f"Database engine lacks production resilience settings: {', '.join(engine_missing_critical)}.",
-                fix="Set `pool_pre_ping=True`, explicit `pool_size` / `max_overflow`, and `connect_args={\"server_settings\": {\"statement_timeout\": \"30000\"}}` (or `command_timeout`).",
+                detail=f"Database engine lacks production resilience settings (without a non-zero PostgreSQL `statement_timeout`, a single slow unindexed query can hold connections until the pool is exhausted): {', '.join(engine_missing_critical)}.",
+                fix="Set `pool_pre_ping=True`, explicit `pool_size` / `max_overflow`, and `connect_args={\"server_settings\": {\"statement_timeout\": \"30000\"}}` (or `command_timeout`). Never leave `statement_timeout` unset or `0`.",
                 locations=engine_missing_critical,
             )
         )
@@ -1971,7 +2454,7 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
                 section="API Security & Ops",
                 level="blocking",
                 title="Unsafe CORS: allow_origins=['*'] with allow_credentials=True",
-                detail=f"Wildcard origin combined with credentials is invalid per Fetch spec and exposes authenticated endpoints: {', '.join(unsafe_cors_locs)}.",
+                detail=f"Browsers reject wildcard origin `*` combined with `allow_credentials=True` per the Fetch spec, silently breaking auth in production even when local `curl` tests pass: {', '.join(unsafe_cors_locs)}.",
                 fix="Specify an explicit allowlist of trusted origins from environment configuration when `allow_credentials=True`.",
                 locations=unsafe_cors_locs,
             )

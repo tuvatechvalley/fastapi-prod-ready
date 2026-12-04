@@ -27,7 +27,7 @@ Returning `404` instead of `403` prevents object-ID enumeration.
 
 ## 3. Safe CORS configuration
 
-Never combine `allow_origins=["*"]` with `allow_credentials=True`. Load an explicit allowlist from environment settings (`CORS_ORIGINS=https://app.example.com`).
+Never combine `allow_origins=["*"]` with `allow_credentials=True` (whether in `app.add_middleware(CORSMiddleware, ...)`, `Middleware(CORSMiddleware, ...)`, or direct `CORSMiddleware(app, ...)`). Browsers reject this combination per the Fetch spec, silently breaking authentication in production even when local `curl` tests pass. Load an explicit allowlist from environment settings (`CORS_ORIGINS=https://app.example.com`).
 
 ## 4. Safe exception handling (no `str(e)` or tracebacks to clients)
 

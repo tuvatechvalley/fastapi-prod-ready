@@ -825,6 +825,188 @@ def check_v030_rules() -> None:
         assert data.get("fail_on") == "warning", f"Expected fail_on=warning, got {data.get('fail_on')}"
 
 
+def check_prod_edge_cases() -> list[str]:
+    """Community prod edge cases: async lazy relationship access, CORS variants, and Postgres statement_timeout."""
+    problems: list[str] = []
+
+    with tempfile.TemporaryDirectory(prefix="fpr_edge_") as tmp:
+        root = Path(tmp)
+        (root / "app").mkdir()
+        (root / "app" / "models.py").write_text(
+            "from sqlalchemy import ForeignKey, Integer\n"
+            "from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship\n\n"
+            "class Base(DeclarativeBase):\n"
+            "    pass\n\n"
+            "class User(Base):\n"
+            "    __tablename__ = 'users'\n"
+            "    id: Mapped[int] = mapped_column(Integer, primary_key=True)\n"
+            "    orders: Mapped[list['Order']] = relationship(back_populates='owner', lazy='raise')\n"
+            "    notes: Mapped[list['Note']] = relationship(back_populates='owner')\n"
+            "    tags: Mapped[list['Tag']] = relationship(lazy='selectin')\n\n"
+            "class Order(Base):\n"
+            "    __tablename__ = 'orders'\n"
+            "    id: Mapped[int] = mapped_column(Integer, primary_key=True)\n"
+            "    owner_id: Mapped[int] = mapped_column(ForeignKey('users.id'), index=True)\n"
+            "    owner: Mapped[User] = relationship(back_populates='orders', lazy='raise')\n\n"
+            "class Note(Base):\n"
+            "    __tablename__ = 'notes'\n"
+            "    id: Mapped[int] = mapped_column(Integer, primary_key=True)\n"
+            "    owner_id: Mapped[int] = mapped_column(ForeignKey('users.id'), index=True)\n"
+            "    owner: Mapped[User] = relationship(back_populates='notes', lazy='raise')\n\n"
+            "class Tag(Base):\n"
+            "    __tablename__ = 'tags'\n"
+            "    id: Mapped[int] = mapped_column(Integer, primary_key=True)\n"
+            "    owner_id: Mapped[int] = mapped_column(ForeignKey('users.id'), index=True)\n",
+            encoding="utf-8",
+        )
+        (root / "app" / "routes.py").write_text(
+            "from pydantic import BaseModel\n"
+            "from sqlalchemy import select\n"
+            "from sqlalchemy.ext.asyncio import AsyncSession\n"
+            "from sqlalchemy.orm import joinedload, selectinload\n"
+            "from app.models import Order, User\n\n"
+            "class Payload(BaseModel):\n"
+            "    orders: list[int]\n\n"
+            "async def bad_scalar_lazy(user_id: int, db: AsyncSession):\n"
+            "    user = await db.scalar(select(User).where(User.id == user_id))\n"
+            "    return user.orders\n\n"
+            "async def bad_get_lazy(user_id: int, db: AsyncSession):\n"
+            "    user = await db.get(User, user_id)\n"
+            "    return user.notes\n\n"
+            "async def bad_scalars_loop(db: AsyncSession):\n"
+            "    users = (await db.scalars(select(User))).all()\n"
+            "    return [u.orders for u in users]\n\n"
+            "async def good_selectinload(user_id: int, db: AsyncSession):\n"
+            "    user = await db.scalar(select(User).options(selectinload(User.orders)).where(User.id == user_id))\n"
+            "    return user.orders\n\n"
+            "async def good_joinedload(order_id: int, db: AsyncSession):\n"
+            "    order = await db.scalar(select(Order).options(joinedload(Order.owner)).where(Order.id == order_id))\n"
+            "    return order.owner\n\n"
+            "async def good_model_selectin(user_id: int, db: AsyncSession):\n"
+            "    user = await db.scalar(select(User).where(User.id == user_id))\n"
+            "    return user.tags\n\n"
+            "async def good_awaitable_attrs(user_id: int, db: AsyncSession):\n"
+            "    user = await db.scalar(select(User).where(User.id == user_id))\n"
+            "    return await user.awaitable_attrs.orders\n\n"
+            "async def good_refresh(user_id: int, db: AsyncSession):\n"
+            "    user = await db.scalar(select(User).where(User.id == user_id))\n"
+            "    await db.refresh(user, ['orders'])\n"
+            "    return user.orders\n\n"
+            "async def good_payload_not_orm(user_id: int, payload: Payload, db: AsyncSession):\n"
+            "    user = await db.scalar(select(User).where(User.id == user_id, User.orders.any()))\n"
+            "    return {'id': user.id, 'count': len(payload.orders)}\n\n"
+            "async def allowed_lazy(user_id: int, db: AsyncSession):\n"
+            "    user = await db.scalar(select(User).where(User.id == user_id))\n"
+            "    return user.orders  # prod-ready:allow loaded by custom event\n",
+            encoding="utf-8",
+        )
+        (root / "app" / "cors_cases.py").write_text(
+            "import os\n"
+            "from fastapi import FastAPI\n"
+            "from fastapi.middleware.cors import CORSMiddleware\n"
+            "from starlette.middleware import Middleware\n\n"
+            "bad_mw = Middleware(CORSMiddleware, allow_origins=['*'], allow_credentials=True)\n"
+            "app1 = FastAPI(middleware=[bad_mw])\n"
+            "app2 = CORSMiddleware(app1, allow_origins=os.getenv('CORS', '*').split(','), allow_credentials=True)\n"
+            "raw = 'https://a.example.com,https://b.example.com'\n"
+            "app3 = FastAPI()\n"
+            "app3.add_middleware(CORSMiddleware, allow_origins=[o for o in raw.split(',') if o != '*'], allow_credentials=True)\n"
+            "app4 = FastAPI()\n"
+            "app4.add_middleware(CORSMiddleware, allow_origins=['*'], allow_credentials=False)\n",
+            encoding="utf-8",
+        )
+        (root / "app" / "db_bad_zero.py").write_text(
+            "from sqlalchemy.ext.asyncio import create_async_engine\n"
+            "eng_zero = create_async_engine(\n"
+            "    'postgresql+asyncpg://u:p@localhost/db',\n"
+            "    pool_pre_ping=True,\n"
+            "    pool_size=10,\n"
+            "    max_overflow=10,\n"
+            "    connect_args={'server_settings': {'statement_timeout': '0'}},\n"
+            ")\n"
+            "eng_cmd_zero = create_async_engine(\n"
+            "    'postgresql+asyncpg://u:p@localhost/db',\n"
+            "    pool_pre_ping=True,\n"
+            "    pool_size=10,\n"
+            "    max_overflow=10,\n"
+            "    connect_args={'command_timeout': 0},\n"
+            ")\n",
+            encoding="utf-8",
+        )
+        (root / "app" / "db_good_nested.py").write_text(
+            "from sqlalchemy.ext.asyncio import create_async_engine\n"
+            "server_settings = {'statement_timeout': '30000'}\n"
+            "eng_nested = create_async_engine(\n"
+            "    'postgresql+asyncpg://u:p@localhost/db',\n"
+            "    pool_pre_ping=True,\n"
+            "    pool_size=10,\n"
+            "    max_overflow=10,\n"
+            "    connect_args={'server_settings': server_settings},\n"
+            ")\n",
+            encoding="utf-8",
+        )
+        (root / "app" / "db_good_listener.py").write_text(
+            "from sqlalchemy import event\n"
+            "from sqlalchemy.ext.asyncio import create_async_engine\n"
+            "eng_listener = create_async_engine(\n"
+            "    'postgresql+asyncpg://u:p@localhost/db',\n"
+            "    pool_pre_ping=True,\n"
+            "    pool_size=10,\n"
+            "    max_overflow=10,\n"
+            ")\n"
+            "@event.listens_for(eng_listener.sync_engine, 'connect')\n"
+            "def _set_timeout(dbapi_conn, _record):\n"
+            "    cur = dbapi_conn.cursor()\n"
+            "    cur.execute('SET statement_timeout = 30000')\n",
+            encoding="utf-8",
+        )
+
+        findings = {f.id: f for f in ast_audit.audit_project(root)}
+
+        # 1. Async lazy relationship checks
+        lazy_f = findings.get("async-lazy-relationship-access")
+        if lazy_f is None:
+            problems.append("missing async-lazy-relationship-access finding")
+        else:
+            joined = " | ".join(lazy_f.locations)
+            for want in ("bad_scalar_lazy", "bad_get_lazy", "bad_scalars_loop"):
+                if want not in joined:
+                    problems.append(f"async-lazy-relationship-access missed {want}: {lazy_f.locations}")
+            for decoy in (
+                "good_selectinload",
+                "good_joinedload",
+                "good_model_selectin",
+                "good_awaitable_attrs",
+                "good_refresh",
+                "good_payload_not_orm",
+                "allowed_lazy",
+            ):
+                if decoy in joined:
+                    problems.append(f"async-lazy-relationship-access false positive on {decoy}: {lazy_f.locations}")
+
+        # 2. CORS wildcard + credentials variants
+        cors_f = findings.get("unsafe-cors-wildcard")
+        if cors_f is None:
+            problems.append("missing unsafe-cors-wildcard finding for Middleware/direct CORSMiddleware")
+        else:
+            if len(cors_f.locations) != 2:
+                problems.append(f"unsafe-cors-wildcard expected 2 hits (Middleware + direct env fallback), got {cors_f.locations}")
+
+        # 3. statement_timeout disabled ("0" / 0) vs nested server_settings & connect listener
+        eng_f = findings.get("async-engine-pool-config")
+        if eng_f is None:
+            problems.append("missing async-engine-pool-config finding for statement_timeout='0' / command_timeout=0")
+        else:
+            joined = " | ".join(eng_f.locations)
+            if len(eng_f.locations) != 2 or "db_bad_zero.py" not in joined:
+                problems.append(f"async-engine-pool-config expected 2 hits in db_bad_zero.py, got {eng_f.locations}")
+            for decoy in ("db_good_nested.py", "db_good_listener.py"):
+                if decoy in joined:
+                    problems.append(f"async-engine-pool-config false positive on {decoy}: {eng_f.locations}")
+
+    return problems
+
+
 def main(argv: list[str] | None = None) -> int:
     selected = set(argv or sys.argv[1:])
     failed = 0
@@ -943,6 +1125,17 @@ def main(argv: list[str] | None = None) -> int:
         else:
             failed += 1
             print("FAIL  v030_rules")
+            for p in problems:
+                print(f"      - {p}")
+
+    if not selected or "prod_edge_cases" in selected:
+        total_checks += 1
+        problems = check_prod_edge_cases()
+        if not problems:
+            print("PASS  prod_edge_cases")
+        else:
+            failed += 1
+            print("FAIL  prod_edge_cases")
             for p in problems:
                 print(f"      - {p}")
 

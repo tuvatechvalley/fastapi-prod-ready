@@ -35,6 +35,8 @@ AsyncSessionLocal = async_sessionmaker(
 
 Example: 4 workers × `(10 + 10)` = 80 connections (< PostgreSQL default 100, leaving 20 for migrations/ops). Use PgBouncer in transaction mode when scaling replicas horizontally.
 
+**Always set a non-zero `statement_timeout`:** Without a server-side `statement_timeout` (or `command_timeout` when behind PgBouncer), a single runaway query on an unindexed column can hold connections open until the pool is exhausted and the entire app appears hung. Never leave it unset or `0` (disabled).
+
 ### PgBouncer / Supabase / Neon (Transaction-Mode Poolers)
 
 When connecting through a transaction-mode pooler (PgBouncer `pool_mode = transaction`, Supabase Supavisor, Neon `-pooler` endpoints), consecutive transactions of one client land on different server connections. `asyncpg`'s prepared statements (cached, and named in numeric order) then collide and fail under concurrent load with `DuplicatePreparedStatementError` or `InvalidSQLStatementNameError`. The SQLAlchemy asyncpg docs recommend `NullPool` (the pooler already pools), unique statement names, and no statement caches:
@@ -74,7 +76,7 @@ class Order(Base):
     items: Mapped[list["OrderItem"]] = relationship(back_populates="order", lazy="raise")
 ```
 
-Load explicitly per query with `select(Order).options(selectinload(Order.items))` (collections) or `joinedload(Order.user)` (many-to-one).
+Load explicitly per query with `select(Order).options(selectinload(Order.items))` (collections) or `joinedload(Order.user)` (many-to-one). Even with `lazy="raise"`, accessing `order.items` in an `async def` route without eager loading in that query crashes at runtime (`MissingGreenlet` with default lazy, or `InvalidRequestError` with `lazy="raise"`) — load upfront with `selectinload`/`joinedload`, or explicitly via `await order.awaitable_attrs.items` / `await db.refresh(order, ["items"])`.
 
 ## 4. Never pass `Depends(get_db)` into `BackgroundTasks`
 
